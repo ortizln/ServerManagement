@@ -1,0 +1,14 @@
+services:
+  kumapanel:
+    build: .
+    container_name: kumapanel
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      - PORT=3001
+      - DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data
+      # Opcional: descomenta para monitorear contenedores Docker locales
+      # - /var/run/docker.sock:/var/run/docker.sock:ro

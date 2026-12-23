@@ -1,0 +1,23 @@
+{
+  "name": "kuma-panel",
+  "version": "1.0.0",
+  "description": "Sistema personal de monitoreo, control y administración de servidores inspirado en Uptime Kuma",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test tests/app.test.js tests/integrations.test.js tests/monitors-domains.test.js tests/i18n.test.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "keywords": [
+    "uptime-kuma",
+    "monitoring",
+    "server-management",
+    "homelab",
+    "dashboard",
+    "status-page"
+  ],
+  "license": "MIT"
+}
