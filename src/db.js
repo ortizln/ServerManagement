@@ -83,6 +83,7 @@ function createSchema(db) {
       parent_id INTEGER DEFAULT NULL,
       server_id INTEGER DEFAULT NULL,
       push_token TEXT UNIQUE DEFAULT NULL,
+      service_name TEXT DEFAULT '',
       description TEXT DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
@@ -232,6 +233,26 @@ function createSchema(db) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_status_page_domains_domain ON status_page_domains(domain);
+
+    CREATE TABLE IF NOT EXISTS backups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      server_id INTEGER DEFAULT NULL,
+      server_name TEXT DEFAULT '',
+      database_name TEXT DEFAULT '',
+      engine TEXT DEFAULT '',
+      type TEXT NOT NULL DEFAULT 'manual',
+      status TEXT NOT NULL DEFAULT 'pending',
+      started_at TEXT DEFAULT NULL,
+      finished_at TEXT DEFAULT NULL,
+      duration_ms INTEGER DEFAULT NULL,
+      file_path TEXT DEFAULT '',
+      file_size_bytes INTEGER DEFAULT NULL,
+      message TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE SET NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_backups_created_at ON backups(created_at DESC);
   `);
 
   // Migraciones seguras para bases de datos existentes
@@ -254,6 +275,9 @@ function createSchema(db) {
   ensureColumn('monitors', 'json_operator', "TEXT DEFAULT '=='");
   ensureColumn('monitors', 'json_expected', "TEXT DEFAULT ''");
   ensureColumn('monitors', 'tls_warn_days', 'INTEGER DEFAULT 14');
+  ensureColumn('monitors', 'service_name', "TEXT DEFAULT ''");
+
+  ensureColumn('backups', 'engine', "TEXT DEFAULT ''");
 
   // Asegurar índice único parcial en agent_token y rellenar tokens faltantes
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_agent_token ON servers(agent_token) WHERE agent_token IS NOT NULL');

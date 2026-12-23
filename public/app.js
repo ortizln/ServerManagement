@@ -21,6 +21,9 @@
     statusPages: [],
     incidents: [],
     incidentFilter: 'all',
+    backups: [],
+    backupsLoaded: false,
+    backupFilters: { serverId: '', type: 'all', search: '' },
     dockerInfo: { loaded: false, available: false, error: null, containers: [] },
     systemStats: null,
     selectedMonitorId: null,
@@ -330,6 +333,14 @@
         // ignore
       }
     });
+
+    es.addEventListener('backup_updated', async () => {
+      try {
+        if (state.view === 'backups') await loadBackups(true);
+      } catch {
+        // ignore
+      }
+    });
   }
 
   function updateLivePill() {
@@ -405,6 +416,17 @@
       if (rerender) render();
     } catch {
       // ignore
+    }
+  }
+
+  async function loadBackups(rerender = true) {
+    try {
+      const res = await window.Api.get('/api/backups?limit=500');
+      state.backups = res.backups || [];
+      state.backupsLoaded = true;
+      if (rerender && state.view === 'backups') render();
+    } catch (err) {
+      toast(`Error cargando la bitácora de backups: ${err.message}`, 'error');
     }
   }
 
@@ -553,6 +575,7 @@
       active: true,
       parent_id: '',
       server_id: '',
+      service_name: '',
       description: '',
       tags: [],
       notificationIds: state.notifications.filter((n) => n.is_default).map((n) => n.id),
@@ -699,6 +722,12 @@
             </div>
 
             <div class="form-group full">
+              <label>Servicio asociado para controlarlo (opcional)</label>
+              <input class="form-control" name="service_name" placeholder="nginx.service, postgresql.service, mi-app.timer..." value="${esc(m.service_name || '')}" />
+              <span class="form-hint">Unidad systemd que se usará para Iniciar / Parar / Reiniciar y ver los logs (journalctl -u). En monitores Docker se controla directamente el contenedor.</span>
+            </div>
+
+            <div class="form-group full">
               <label>Etiquetas</label>
               <div class="checkbox-grid">
                 ${
@@ -779,6 +808,7 @@
           retry_interval_sec: Number(fd.get('retry_interval_sec') || 15),
           parent_id: fd.get('parent_id') ? Number(fd.get('parent_id')) : null,
           server_id: fd.get('server_id') ? Number(fd.get('server_id')) : null,
+          service_name: fd.get('service_name') || '',
           description: fd.get('description') || '',
           tagIds: Array.from(form.querySelectorAll('[name="tagIds"]:checked')).map((el) => Number(el.value)),
           notificationIds: Array.from(form.querySelectorAll('[name="notificationIds"]:checked')).map((el) => Number(el.value)),
@@ -1516,6 +1546,145 @@
     );
   }
 
+  function openManualBackupModal() {
+    openModal(
+      `
+      <div class="modal">
+        <div class="modal-header">
+          <h3>Nuevo backup manual</h3>
+          <button class="btn btn-icon" data-close-modal>${window.icon('x')}</button>
+        </div>
+        <form id="backup-form" class="modal-body">
+          <div class="form-grid">
+            <div class="form-group full">
+              <label>Servidor con bases de datos</label>
+              <select class="form-control" name="server_id" id="backup-server" required>
+                <option value="">Selecciona un servidor...</option>
+                ${state.servers
+                  .map((s) => `<option value="${s.id}">${esc(s.name)} (${esc(s.hostname)})</option>`)
+                  .join('')}
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Motor de base de datos</label>
+              <select class="form-control" name="engine" id="backup-engine">
+                <option value="postgres">PostgreSQL (pg_dump)</option>
+                <option value="mysql">MySQL / MariaDB (mysqldump)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Puerto de la BD</label>
+              <input class="form-control" name="db_port" id="backup-db-port" type="number" min="1" max="65535" value="5432" />
+            </div>
+            <div class="form-group">
+              <label>Usuario de la BD</label>
+              <input class="form-control" name="db_user" required placeholder="postgres / root / app_user" />
+            </div>
+            <div class="form-group">
+              <label>Contraseña de la BD (opcional)</label>
+              <input class="form-control" name="db_password" type="password" placeholder="Vacío si usas autenticación local" />
+            </div>
+            <div class="form-group full">
+              <label>Bases de datos a respaldar (una por línea)</label>
+              <textarea class="form-control" name="databases" id="backup-databases" rows="5" required placeholder="mi_base_de_datos&#10;otra_base_de_datos"></textarea>
+              <span class="form-hint">Se conectará por SSH al servidor y generará un archivo por cada base de datos.</span>
+            </div>
+            <div class="form-group full">
+              <label>Directorio remoto donde guardar los archivos (opcional)</label>
+              <input class="form-control" name="remote_dir" placeholder="/var/backups/kumapanel" />
+              <span class="form-hint">Por defecto /var/backups/kumapanel/&lt;servidor&gt;. Los archivos permanecen en el servidor de origen.</span>
+            </div>
+          </div>
+          <div class="modal-footer" style="padding:12px 0 0;">
+            <button type="button" class="btn" data-close-modal>Cancelar</button>
+            <button type="submit" class="btn btn-primary">Ejecutar backup</button>
+          </div>
+        </form>
+      </div>
+      `,
+      (root) => {
+        const engineSel = root.querySelector('#backup-engine');
+        const portInput = root.querySelector('#backup-db-port');
+        engineSel.addEventListener('change', () => {
+          portInput.value = engineSel.value === 'mysql' ? 3306 : 5432;
+        });
+
+        root.querySelector('#backup-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const serverId = Number(fd.get('server_id'));
+          const dbs = String(fd.get('databases') || '')
+            .split(/[\n,]/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (!serverId || dbs.length === 0) {
+            toast('Selecciona un servidor y al menos una base de datos.', 'error');
+            return;
+          }
+          try {
+            const res = await window.Api.post('/api/backups/run', {
+              server_id: serverId,
+              engine: fd.get('engine'),
+              db_port: Number(fd.get('db_port')) || null,
+              db_user: fd.get('db_user'),
+              db_password: fd.get('db_password') || '',
+              remote_dir: fd.get('remote_dir') || '',
+              databases: dbs,
+              type: 'manual',
+            });
+            toast(`Backup en curso para ${dbs.length} base(s) de datos`);
+            closeModal();
+            state.backups = [...(res.backups || []), ...(state.backups || [])];
+            state.backupsLoaded = true;
+            render();
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        });
+      }
+    );
+  }
+
+  function openServiceLogsModal(monitor) {
+    openModal(
+      `
+      <div class="modal" style="max-width:920px;">
+        <div class="modal-header">
+          <h3>Logs del servicio · ${esc(monitor.name)}</h3>
+          <button class="btn btn-icon" data-close-modal>${window.icon('x')}</button>
+        </div>
+        <div class="modal-body">
+          <div id="svc-logs-body" style="font-family:var(--mono);font-size:12.5px;color:var(--text-muted);">Cargando últimos registros...</div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" id="svc-logs-refresh">${window.icon('refresh')} Actualizar</button>
+          <button class="btn btn-primary" data-close-modal>Cerrar</button>
+        </div>
+      </div>
+      `,
+      (root) => {
+        const body = root.querySelector('#svc-logs-body');
+        const load = async () => {
+          body.textContent = 'Cargando últimos registros...';
+          try {
+            const r = await window.Api.get(`/api/monitors/${monitor.id}/service/logs?lines=150`);
+            body.innerHTML = `
+              <div style="margin-bottom:8px;font-size:12px;color:var(--text-muted);">
+                ${esc(r.host)} · ${r.kind === 'docker' ? 'docker logs' : 'journalctl -u'} · <strong>${esc(r.target)}</strong>
+                ${r.truncated ? ' · (salida truncada)' : ''}
+              </div>
+              <pre class="code-block" style="max-height:52vh;overflow:auto;margin:0;white-space:pre-wrap;">${esc(r.logs || '(sin salida)')}</pre>
+            `;
+          } catch (err) {
+            body.innerHTML = `<div style="color:var(--pending);">${esc(err.message)}</div>`;
+          }
+        };
+        load();
+        root.querySelector('#svc-logs-refresh').addEventListener('click', load);
+      }
+    );
+  }
+
   // --- VISTAS ---
   function renderAuthScreen() {
     const isSetup = state.auth.needsSetup;
@@ -1630,6 +1799,7 @@
       ['maintenance', 'wrench', 'Mantenimiento'],
       ['status_pages', 'globe', 'Estado'],
       ['notifications', 'bell', 'Alertas'],
+      ['backups', 'download', 'Backups'],
       ['settings', 'settings', 'Ajustes'],
     ];
     return `
@@ -1832,6 +2002,11 @@
       const pushUrl = selected.type === 'push' ? `${window.location.origin}/api/push/${selected.push_token}?status=up&msg=OK&ping=` : '';
       const serverObj = state.servers.find((s) => s.id === selected.server_id);
       const events = state.monitorHistory.events || [];
+      const svcTarget =
+        selected.type === 'docker'
+          ? String(selected.docker_container || selected.hostname || '').trim()
+          : String(selected.service_name || '').trim();
+      const svcHost = serverObj ? `${serverObj.ssh_user || 'root'}@${serverObj.hostname}` : 'host local del panel';
 
       detailHtml = `
         ${kpiHtml}
@@ -1859,6 +2034,33 @@
           <button class="btn" id="btn-clone-mon">${window.icon('copy')} Clonar</button>
           <a class="btn" href="/api/monitors/${selected.id}/heartbeats/csv?range=${encodeURIComponent(state.selectedRange)}" download>${window.icon('download')} CSV</a>
           <button class="btn btn-danger" id="btn-delete-mon">${window.icon('trash')} Eliminar</button>
+        </div>
+
+        <div class="card" style="margin-bottom:16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div style="min-width:0;">
+              <h3 class="card-title" style="margin:0;">${window.icon('terminal')} Control de servicio</h3>
+              <div style="font-size:12.5px;color:var(--text-muted);margin-top:4px;">
+                ${
+                  svcTarget
+                    ? `Destino: <code style="font-family:var(--mono);">${selected.type === 'docker' ? 'docker' : 'systemctl'} ${esc(svcTarget)}</code> · Host: <strong>${esc(svcHost)}</strong>`
+                    : 'Sin servicio asociado: edita el monitor e indica el nombre del servicio systemd (o usa un monitor Docker) para controlarlo desde aquí.'
+                }
+              </div>
+            </div>
+            ${
+              svcTarget
+                ? `
+                  <div class="btn-group">
+                    <button class="btn btn-sm btn-primary" id="btn-svc-start">${window.icon('play')} Iniciar</button>
+                    <button class="btn btn-sm btn-danger" id="btn-svc-stop">${window.icon('pause')} Parar</button>
+                    <button class="btn btn-sm" id="btn-svc-restart">${window.icon('refresh')} Reiniciar</button>
+                    <button class="btn btn-sm" id="btn-svc-logs">${window.icon('terminal')} Logs</button>
+                  </div>
+                `
+                : ''
+            }
+          </div>
         </div>
 
         ${
@@ -2439,6 +2641,139 @@
     `;
   }
 
+  function backupStatusPill(status) {
+    const cls = status === 'completed' ? 'up' : status === 'running' ? 'pending' : status === 'failed' ? 'down' : 'paused';
+    const label =
+      { completed: 'Completado', running: 'En curso', failed: 'Fallido', pending: 'Pendiente' }[status] || status || '—';
+    return `<span class="uptime-pill ${cls}">${esc(label)}</span>`;
+  }
+
+  function backupDuration(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    if (n < 1000) return `${n} ms`;
+    const s = n / 1000;
+    if (s < 60) return `${s.toFixed(1)} s`;
+    const m = Math.floor(s / 60);
+    return `${m}m ${Math.round(s % 60)}s`;
+  }
+
+  function renderBackupsView() {
+    const f = state.backupFilters;
+    const list = (state.backups || []).filter((b) => {
+      if (f.serverId && Number(b.server_id) !== Number(f.serverId)) return false;
+      if (f.type !== 'all' && b.type !== f.type) return false;
+      if (f.search) {
+        const hay = `${b.database_name || ''} ${b.server_name || ''} ${b.message || ''}`.toLowerCase();
+        if (!hay.includes(f.search.trim().toLowerCase())) return false;
+      }
+      return true;
+    });
+
+    return `
+      <main class="content-pane" style="width:100%;">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Bitácora de Backups</h1>
+            <p class="page-subtitle">Historial de todas las copias de seguridad de bases de datos (manuales y automáticas) de tus servidores.</p>
+          </div>
+          <div class="btn-group">
+            <button class="btn" id="btn-refresh-backups">${window.icon('refresh')} Actualizar</button>
+            <button class="btn btn-primary" id="btn-new-backup">${window.icon('plus')} Nuevo backup manual</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="filter-row" style="margin-bottom:14px;gap:10px;">
+            <select id="backup-filter-server">
+              <option value="">Servidor: Todos</option>
+              ${state.servers
+                .map(
+                  (s) =>
+                    `<option value="${s.id}" ${String(f.serverId) === String(s.id) ? 'selected' : ''}>${esc(s.name)}</option>`
+                )
+                .join('')}
+            </select>
+            <select id="backup-filter-type">
+              <option value="all" ${f.type === 'all' ? 'selected' : ''}>Tipo: Todos</option>
+              <option value="manual" ${f.type === 'manual' ? 'selected' : ''}>Manual</option>
+              <option value="automatico" ${f.type === 'automatico' ? 'selected' : ''}>Automático</option>
+            </select>
+            <div class="search-box" style="flex:1;min-width:200px;">
+              ${window.icon('search')}
+              <input id="backup-filter-search" placeholder="Buscar base de datos, servidor o mensaje..." value="${esc(f.search)}" />
+            </div>
+          </div>
+
+          ${
+            !state.backupsLoaded
+              ? `<div class="empty-state" style="padding:28px;"><span>Cargando bitácora...</span></div>`
+              : list.length === 0
+                ? `
+                  <div class="empty-state">
+                    <h3>Sin registros de backup</h3>
+                    <p>Cuando ejecutes un backup manual o se programe uno automático, aparecerá aquí el historial completo.</p>
+                    <div class="btn-group">
+                      <button class="btn btn-primary" id="btn-empty-new-backup">${window.icon('plus')} Crear primer backup</button>
+                    </div>
+                  </div>
+                `
+                : `
+                  <div class="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Fecha / Hora</th>
+                          <th>Servidor</th>
+                          <th>Base de datos</th>
+                          <th>Motor</th>
+                          <th>Tipo</th>
+                          <th>Estado</th>
+                          <th>Duración</th>
+                          <th>Tamaño</th>
+                          <th>Mensaje</th>
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${list
+                          .map(
+                            (b) => `
+                              <tr>
+                                <td style="white-space:nowrap;font-family:var(--mono);font-size:12px;">${esc(formatTime(b.created_at))}</td>
+                                <td>${esc(b.server_name || (b.server_id ? `#${b.server_id}` : '—'))}</td>
+                                <td><strong style="font-family:var(--mono);font-size:12.5px;">${esc(b.database_name || '—')}</strong></td>
+                                <td><span class="type-badge">${b.engine === 'mysql' ? 'MySQL' : b.engine === 'postgres' ? 'Postgres' : '—'}</span></td>
+                                <td><span class="type-badge">${b.type === 'manual' ? 'Manual' : 'Auto'}</span></td>
+                                <td>${backupStatusPill(b.status)}</td>
+                                <td style="font-family:var(--mono);font-size:12px;">${esc(backupDuration(b.duration_ms))}</td>
+                                <td style="font-family:var(--mono);font-size:12px;">${b.file_size_bytes ? esc(formatBytes(b.file_size_bytes)) : '—'}</td>
+                                <td style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(b.message || '')}">${esc(b.message || '—')}</td>
+                                <td style="white-space:nowrap;">
+                                  ${
+                                    b.file_path
+                                      ? `<button class="btn btn-sm" data-copy="${esc(b.file_path)}" title="Copiar ruta del archivo">${window.icon('copy')}</button>`
+                                      : ''
+                                  }
+                                  <button class="btn btn-sm btn-danger" data-del-backup="${b.id}" title="Eliminar registro">${window.icon('trash')}</button>
+                                </td>
+                              </tr>
+                            `
+                          )
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div style="margin-top:10px;font-size:12px;color:var(--text-muted);">
+                    Mostrando ${list.length} de ${state.backups.length} registro(s).
+                  </div>
+                `
+          }
+        </div>
+      </main>
+    `;
+  }
+
   function renderSettingsView() {
     return `
       <main class="content-pane" style="width:100%;">
@@ -2591,6 +2926,9 @@
       case 'notifications':
         bodyHtml = renderNotificationsView();
         break;
+      case 'backups':
+        bodyHtml = renderBackupsView();
+        break;
       case 'settings':
         bodyHtml = renderSettingsView();
         break;
@@ -2635,6 +2973,7 @@
       btn.addEventListener('click', () => {
         state.view = btn.getAttribute('data-nav');
         render();
+        if (state.view === 'backups' && !state.backupsLoaded) loadBackups(true);
       });
     });
 
@@ -2844,6 +3183,44 @@
           copyText(`curl -fsS "${window.location.origin}/api/push/${selected.push_token}?status=up&msg=OK"`, 'Comando curl copiado');
         });
       }
+
+      // Control de servicio (docker / systemd)
+      const svcTarget =
+        selected.type === 'docker'
+          ? String(selected.docker_container || selected.hostname || '').trim()
+          : String(selected.service_name || '').trim();
+      const svcServerObj = state.servers.find((s) => s.id === selected.server_id);
+      const svcHost = svcServerObj ? `${svcServerObj.ssh_user || 'root'}@${svcServerObj.hostname}` : 'el host del panel';
+      const runServiceAction = async (btn, action, confirmMsg) => {
+        if (confirmMsg && !window.confirm(confirmMsg)) return;
+        btn.disabled = true;
+        try {
+          const r = await window.Api.post(`/api/monitors/${selected.id}/service`, { action });
+          const label = action === 'start' ? 'iniciado' : action === 'stop' ? 'detenido' : 'reiniciado';
+          toast(`Servicio ${label} en ${r.host}: ${r.target}`);
+          await loadBootstrap(false);
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          btn.disabled = false;
+        }
+      };
+      const svcStart = document.getElementById('btn-svc-start');
+      if (svcStart) svcStart.addEventListener('click', () => runServiceAction(svcStart, 'start'));
+      const svcStop = document.getElementById('btn-svc-stop');
+      if (svcStop) {
+        svcStop.addEventListener('click', () =>
+          runServiceAction(svcStop, 'stop', `¿Parar el servicio "${svcTarget}" en ${svcHost}? El monitor puede marcarlo como Caído.`)
+        );
+      }
+      const svcRestart = document.getElementById('btn-svc-restart');
+      if (svcRestart) {
+        svcRestart.addEventListener('click', () =>
+          runServiceAction(svcRestart, 'restart', `¿Reiniciar el servicio "${svcTarget}" en ${svcHost}? Habrá una interrupción breve.`)
+        );
+      }
+      const svcLogs = document.getElementById('btn-svc-logs');
+      if (svcLogs) svcLogs.addEventListener('click', () => openServiceLogsModal(selected));
     }
 
     // Servidores
@@ -2994,6 +3371,58 @@
         render();
       });
     }
+
+    // Backups (bitácora)
+    const newBackupBtn = document.getElementById('btn-new-backup');
+    if (newBackupBtn) newBackupBtn.addEventListener('click', () => openManualBackupModal());
+    const emptyNewBackup = document.getElementById('btn-empty-new-backup');
+    if (emptyNewBackup) emptyNewBackup.addEventListener('click', () => openManualBackupModal());
+    const refreshBackupsBtn = document.getElementById('btn-refresh-backups');
+    if (refreshBackupsBtn) {
+      refreshBackupsBtn.addEventListener('click', async () => {
+        await loadBackups(true);
+        toast('Bitácora actualizada');
+      });
+    }
+    const backupFilterServer = document.getElementById('backup-filter-server');
+    if (backupFilterServer) {
+      backupFilterServer.addEventListener('change', (e) => {
+        state.backupFilters.serverId = e.target.value;
+        render();
+      });
+    }
+    const backupFilterType = document.getElementById('backup-filter-type');
+    if (backupFilterType) {
+      backupFilterType.addEventListener('change', (e) => {
+        state.backupFilters.type = e.target.value;
+        render();
+      });
+    }
+    const backupFilterSearch = document.getElementById('backup-filter-search');
+    if (backupFilterSearch) {
+      backupFilterSearch.addEventListener('input', (e) => {
+        state.backupFilters.search = e.target.value;
+        const pos = e.target.selectionStart;
+        render();
+        const fresh = document.getElementById('backup-filter-search');
+        if (fresh) {
+          fresh.focus();
+          fresh.setSelectionRange(pos, pos);
+        }
+      });
+    }
+    document.querySelectorAll('[data-del-backup]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!window.confirm('¿Eliminar este registro de la bitácora de backups? (No borra el archivo del servidor remoto)')) return;
+        try {
+          await window.Api.del(`/api/backups/${btn.getAttribute('data-del-backup')}`);
+          toast('Registro eliminado');
+          await loadBackups(true);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
 
     // Ajustes
     const settingsForm = document.getElementById('settings-form');

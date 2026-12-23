@@ -27,6 +27,18 @@ const { isMonitorInMaintenance } = require('./monitorEngine');
 const { sendTestNotification } = require('./notifications');
 const { collectSystemStats } = require('./systemStats');
 const { listDockerContainers } = require('./dockerDiscovery');
+const {
+  ENGINES,
+  DEFAULT_REMOTE_DIR,
+  DEFAULT_PORTS,
+  executeRemoteBackup,
+} = require('./backupEngine');
+const {
+  ACTIONS: SERVICE_ACTIONS,
+  resolveServiceTarget,
+  runServiceAction,
+  fetchServiceLogs,
+} = require('./serviceControl');
 const { buildMonitorStatusBadge, buildMonitorUptimeBadge } = require('./badges');
 const { seedSampleData } = require('./seed');
 const {
@@ -378,6 +390,61 @@ function getGlobalIncidents(limit = 80) {
        LIMIT ?`
     )
     .all(limit);
+}
+
+/**
+ * Ejecuta en segundo plano la cola de backups de una petición y actualiza
+ * la bitácora (running → completed/failed) emitiendo eventos SSE.
+ */
+async function processBackupQueue(rows, options, emitEvent) {
+  const { server, engine, dbHost, dbPort, dbUser, dbPassword, remoteDir, type } = options;
+  const db = getDb();
+
+  for (const row of rows) {
+    const startedMs = Date.now();
+    try {
+      const result = await executeRemoteBackup({
+        server,
+        engine,
+        databaseName: row.database_name,
+        dbHost,
+        dbPort,
+        dbUser,
+        dbPassword,
+        remoteDir,
+      });
+      const finishedAt = nowIso();
+      db.prepare(
+        `UPDATE backups SET status = 'completed', finished_at = ?, duration_ms = ?,
+           file_path = ?, file_size_bytes = ?, message = ? WHERE id = ?`
+      ).run(
+        finishedAt,
+        Date.now() - startedMs,
+        result.filePath,
+        result.sizeBytes,
+        'Backup completado correctamente.',
+        row.id
+      );
+    } catch (err) {
+      const finishedAt = nowIso();
+      db.prepare(
+        `UPDATE backups SET status = 'failed', finished_at = ?, duration_ms = ?,
+           file_path = ?, message = ? WHERE id = ?`
+      ).run(
+        finishedAt,
+        Date.now() - startedMs,
+        err.filePath || '',
+        String(err.message || 'Error desconocido durante el backup.'),
+        row.id
+      );
+    }
+    const updated = db.prepare('SELECT * FROM backups WHERE id = ?').get(row.id);
+    try {
+      emitEvent('backup_updated', { backup: updated, type: type || row.type });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function validateMonitorPayload(body, isUpdate = false) {
@@ -842,8 +909,8 @@ function createApiHandler({ monitorEngine, emitEvent }) {
             `INSERT INTO monitors
               (name, type, url, hostname, port, method, expected_status, keyword, json_path, json_operator, json_expected,
                dns_record_type, docker_container, headers, body, ignore_tls, check_tls, tls_warn_days, interval_sec,
-               timeout_sec, max_retries, retry_interval_sec, active, parent_id, server_id, push_token, description, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+               timeout_sec, max_retries, retry_interval_sec, active, parent_id, server_id, push_token, service_name, description, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             String(body.name).trim(),
@@ -872,6 +939,7 @@ function createApiHandler({ monitorEngine, emitEvent }) {
             body.parent_id ? toInt(body.parent_id, null) : null,
             body.server_id ? toInt(body.server_id, null) : null,
             pushToken,
+            String(body.service_name || '').trim(),
             String(body.description || ''),
             ts,
             ts
@@ -921,7 +989,7 @@ function createApiHandler({ monitorEngine, emitEvent }) {
                keyword = ?, json_path = ?, json_operator = ?, json_expected = ?, dns_record_type = ?,
                docker_container = ?, headers = ?, body = ?, ignore_tls = ?, check_tls = ?, tls_warn_days = ?,
                interval_sec = ?, timeout_sec = ?, max_retries = ?, retry_interval_sec = ?, active = ?,
-               parent_id = ?, server_id = ?, push_token = ?, description = ?, updated_at = ?
+               parent_id = ?, server_id = ?, push_token = ?, service_name = ?, description = ?, updated_at = ?
              WHERE id = ?`
           ).run(
             String(merged.name).trim(),
@@ -950,6 +1018,7 @@ function createApiHandler({ monitorEngine, emitEvent }) {
             merged.parent_id ? toInt(merged.parent_id, null) : null,
             merged.server_id ? toInt(merged.server_id, null) : null,
             pushToken,
+            String(merged.service_name || existing.service_name || '').trim(),
             String(merged.description || ''),
             nowIso(),
             id
@@ -974,6 +1043,73 @@ function createApiHandler({ monitorEngine, emitEvent }) {
           sendJson(res, 200, { ok: true });
           return true;
         }
+      }
+
+      // --- CONTROL DE SERVICIOS (Docker / systemd-journal) ---
+      const svcMatch = matchRoute(pathname, '/api/monitors/:id/service');
+      if (svcMatch && method === 'POST') {
+        const id = Number.parseInt(svcMatch.id, 10);
+        const monitor = db.prepare('SELECT * FROM monitors WHERE id = ?').get(id);
+        if (!monitor) {
+          sendError(res, 404, 'Monitor no encontrado.');
+          return true;
+        }
+        const body = await readJsonBody(req);
+        const action = String(body.action || '').toLowerCase();
+        if (!SERVICE_ACTIONS.has(action)) {
+          sendError(res, 400, 'Acción no válida. Usa start, stop o restart.');
+          return true;
+        }
+        const target = resolveServiceTarget(monitor);
+        if (!target) {
+          sendError(
+            res,
+            400,
+            'Este monitor no tiene servicio asociado: usa un monitor Docker o indica el nombre del servicio systemd en la edición del monitor.'
+          );
+          return true;
+        }
+        const server = monitor.server_id
+          ? db.prepare('SELECT * FROM servers WHERE id = ?').get(monitor.server_id)
+          : null;
+        try {
+          const result = await runServiceAction({ server, ...target, action });
+          // Re-comprobamos el monitor para que el panel refleje el nuevo estado
+          monitorEngine.runCheck(id, { manual: true }).catch(() => {});
+          sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          sendError(res, 502, err.message);
+        }
+        return true;
+      }
+
+      const svcLogsMatch = matchRoute(pathname, '/api/monitors/:id/service/logs');
+      if (svcLogsMatch && method === 'GET') {
+        const id = Number.parseInt(svcLogsMatch.id, 10);
+        const monitor = db.prepare('SELECT * FROM monitors WHERE id = ?').get(id);
+        if (!monitor) {
+          sendError(res, 404, 'Monitor no encontrado.');
+          return true;
+        }
+        const target = resolveServiceTarget(monitor);
+        if (!target) {
+          sendError(res, 400, 'Este monitor no tiene servicio asociado para consultar sus logs.');
+          return true;
+        }
+        const server = monitor.server_id
+          ? db.prepare('SELECT * FROM servers WHERE id = ?').get(monitor.server_id)
+          : null;
+        try {
+          const result = await fetchServiceLogs({
+            server,
+            ...target,
+            lines: toInt(urlObj.searchParams.get('lines'), 100, 10, 500),
+          });
+          sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          sendError(res, 502, err.message);
+        }
+        return true;
       }
 
       const monActionMatch = matchRoute(pathname, '/api/monitors/:id/:action');
@@ -1019,8 +1155,8 @@ function createApiHandler({ monitorEngine, emitEvent }) {
               `INSERT INTO monitors
                 (name, type, url, hostname, port, method, expected_status, keyword, json_path, json_operator, json_expected,
                  dns_record_type, docker_container, headers, body, ignore_tls, check_tls, tls_warn_days, interval_sec,
-                 timeout_sec, max_retries, retry_interval_sec, active, parent_id, server_id, push_token, description, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                 timeout_sec, max_retries, retry_interval_sec, active, parent_id, server_id, push_token, service_name, description, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             )
             .run(
               `${monitor.name} (copia)`,
@@ -1049,6 +1185,7 @@ function createApiHandler({ monitorEngine, emitEvent }) {
               monitor.parent_id,
               monitor.server_id,
               monitor.type === 'push' ? generatePushToken() : null,
+              monitor.service_name || '',
               monitor.description,
               ts,
               ts
@@ -1396,6 +1533,148 @@ function createApiHandler({ monitorEngine, emitEvent }) {
 
       if (method === 'DELETE' && pathname === '/api/notification-logs') {
         db.prepare('DELETE FROM notification_logs').run();
+        sendJson(res, 200, { ok: true });
+        return true;
+      }
+
+      // --- BITÁCORAS DE RESPALDO ---
+      if (method === 'GET' && pathname === '/api/backups') {
+        const limit = toInt(urlObj.searchParams.get('limit'), 200, 1, 1000);
+        const offset = toInt(urlObj.searchParams.get('offset'), 0, 0, 100000);
+        const serverId = urlObj.searchParams.get('server_id') || null;
+        const databaseName = urlObj.searchParams.get('database_name') || null;
+        const type = urlObj.searchParams.get('type') || null;
+
+        let query = 'SELECT * FROM backups';
+        const params = [];
+        const conditions = [];
+        if (serverId) {
+          conditions.push('server_id = ?');
+          params.push(toInt(serverId, null));
+        }
+        if (databaseName) {
+          conditions.push('database_name = ?');
+          params.push(databaseName);
+        }
+        if (type) {
+          conditions.push('type = ?');
+          params.push(type);
+        }
+        if (conditions.length) query += ' WHERE ' + conditions.join(' AND ');
+        query += ' ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?';
+        params.push(limit, offset);
+
+        const rows = db.prepare(query).all(...params);
+        const total = db.prepare('SELECT COUNT(*) as cnt FROM backups').get().cnt;
+        sendJson(res, 200, { ok: true, backups: rows, total });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/backups') {
+        const body = await readJsonBody(req);
+        const serverId = body.server_id ? toInt(body.server_id, null) : null;
+        const databaseName = String(body.database_name || '').trim();
+        const type = String(body.type || 'manual');
+        if (!serverId && !databaseName) {
+          sendError(res, 400, 'Indica el servidor o la base de datos para registrar el backup.');
+          return true;
+        }
+        const ts = nowIso();
+        const info = db
+          .prepare(
+            `INSERT INTO backups (server_id, server_name, database_name, type, status, started_at, message, created_at)
+             VALUES (?, ?, ?, ?, 'completed', ?, ?, ?)`
+          )
+          .run(
+            serverId,
+            serverId ? (db.prepare('SELECT name FROM servers WHERE id = ?').get(serverId)?.name || '') : '',
+            databaseName,
+            type,
+            ts,
+            String(body.message || ''),
+            ts
+          );
+        const backup = db.prepare('SELECT * FROM backups WHERE id = ?').get(Number(info.lastInsertRowid));
+        sendJson(res, 201, { ok: true, backup });
+        return true;
+      }
+
+      // Ejecución real del backup por SSH en el servidor remoto
+      if (method === 'POST' && pathname === '/api/backups/run') {
+        const body = await readJsonBody(req);
+        const serverId = toInt(body.server_id, null);
+        const engine = String(body.engine || 'postgres').toLowerCase();
+        const databases = (Array.isArray(body.databases) ? body.databases : [body.database_name])
+          .map((d) => String(d || '').trim())
+          .filter(Boolean);
+
+        if (!serverId) {
+          sendError(res, 400, 'Indica el servidor donde ejecutar el backup.');
+          return true;
+        }
+        if (!ENGINES.has(engine)) {
+          sendError(res, 400, `Motor de base de datos no válido: ${engine}`);
+          return true;
+        }
+        if (databases.length === 0) {
+          sendError(res, 400, 'Indica al menos una base de datos para respaldar.');
+          return true;
+        }
+        const dbUser = String(body.db_user || '').trim();
+        if (!dbUser) {
+          sendError(res, 400, 'El usuario de la base de datos es obligatorio.');
+          return true;
+        }
+
+        const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+        if (!server) {
+          sendError(res, 404, 'Servidor no encontrado.');
+          return true;
+        }
+
+        const type = body.type === 'automatico' ? 'automatico' : 'manual';
+        const remoteDir = String(body.remote_dir || '').trim() || DEFAULT_REMOTE_DIR;
+        const dbPort = toInt(body.db_port, DEFAULT_PORTS[engine], 1, 65535);
+        const ts = nowIso();
+        const insert = db.prepare(
+          `INSERT INTO backups (server_id, server_name, database_name, engine, type, status, started_at, message, created_at)
+           VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)`
+        );
+        const created = [];
+        for (const dbName of databases) {
+          const info = insert.run(serverId, server.name, dbName, engine, type, ts, 'Backup en curso...', ts);
+          created.push(db.prepare('SELECT * FROM backups WHERE id = ?').get(Number(info.lastInsertRowid)));
+        }
+
+        // Se lanza en segundo plano: la petición responde ya con las entradas en curso.
+        processBackupQueue(
+          created,
+          {
+            server,
+            engine,
+            dbHost: String(body.db_host || '').trim() || '127.0.0.1',
+            dbPort,
+            dbUser,
+            dbPassword: String(body.db_password || ''),
+            remoteDir,
+            type,
+          },
+          emitEvent
+        ).catch((err) => console.error('[BACKUPS]', err));
+
+        sendJson(res, 202, { ok: true, backups: created, remoteDir });
+        return true;
+      }
+
+      const backupMatch = matchRoute(pathname, '/api/backups/:id');
+      if (backupMatch && method === 'DELETE') {
+        const id = Number.parseInt(backupMatch.id, 10);
+        const existing = db.prepare('SELECT id FROM backups WHERE id = ?').get(id);
+        if (!existing) {
+          sendError(res, 404, 'Registro de backup no encontrado.');
+          return true;
+        }
+        db.prepare('DELETE FROM backups WHERE id = ?').run(id);
         sendJson(res, 200, { ok: true });
         return true;
       }
