@@ -27,6 +27,7 @@ const {
 } = require('../src/backupEngine');
 const { computeNextRunAt } = require('../src/backupScheduler');
 const { dispatchBackupNotification } = require('../src/notifications');
+const { parseDockerLines } = require('../src/dockerDiscovery');
 
 test('motor de backups: comandos remotos seguros y bien escapados', () => {
   // Escapado de comillas simples para shell POSIX
@@ -200,6 +201,17 @@ test('programador de backups: cifrado, retención, discovery y próximo disparo'
   assert.equal(pwdCmd.env.SSHPASS, 'secretSSH');
   assert.ok(!pwdCmd.args.join(' ').includes('secretSSH'));
   assert.equal(pwdCmd.usingPassword, true);
+
+  const parsed = parseDockerLines(
+    '{"ID":"abc123","Names":"nginx","Image":"nginx:latest","State":"running","Status":"Up 2h","Ports":"0.0.0.0:80->80/tcp"}\n' +
+    'not-json\n' +
+    '{"ID":"def456","Names":"redis","Image":"redis:7","State":"exited","Status":"Exited (0)","Ports":""}\n'
+  );
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].name, 'nginx');
+  assert.equal(parsed[0].state, 'running');
+  assert.equal(parsed[1].name, 'redis');
+  assert.equal(parsed[1].state, 'exited');
 });
 
 test('utilidades de validación y parseo', () => {
@@ -518,6 +530,25 @@ test('flujo completo API: auth, monitores reales, push, mantenimiento, status pa
     const schDel = await req('DELETE', `/api/backup-schedules/${sch.id}`);
     assert.equal(schDel.status, 200);
     assert.equal((await req('DELETE', `/api/backup-schedules/${sch.id}`)).status, 404);
+
+    // --- CONTENEDORES DOCKER POR SERVIDOR ---
+    const dcMissing = await req('GET', '/api/servers/999999/docker/containers');
+    assert.equal(dcMissing.status, 404);
+
+    const dcBadAction = await req('POST', `/api/servers/${serverId}/docker/action`, {
+      container: 'nginx',
+      action: 'explode',
+    });
+    assert.equal(dcBadAction.status, 400);
+
+    const dcBadName = await req('POST', `/api/servers/${serverId}/docker/action`, {
+      container: 'bad;rm -rf /',
+      action: 'restart',
+    });
+    assert.equal(dcBadName.status, 400);
+
+    const dcBadLogs = await req('GET', `/api/servers/${serverId}/docker/logs?container=bad;name`);
+    assert.equal(dcBadLogs.status, 400);
 
     // --- CONTROL DE SERVICIOS (docker / systemd) ---
     const svcPut = await req('PUT', `/api/monitors/${pushMonId}`, {

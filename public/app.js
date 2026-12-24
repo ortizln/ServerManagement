@@ -1981,6 +1981,189 @@
     );
   }
 
+  function openServerDockerModal(server) {
+    if (!server) return;
+    let containers = [];
+    let filterText = '';
+    let activeLogsContainer = null;
+
+    openModal(
+      `
+      <div class="modal" style="max-width:960px;">
+        <div class="modal-header">
+          <h3>${window.icon('box')} Contenedores Docker · ${esc(server.name)}</h3>
+          <button class="btn btn-icon" data-close-modal>${window.icon('x')}</button>
+        </div>
+        <div class="modal-body">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+            <div class="search-box" style="flex:1;min-width:200px;">
+              ${window.icon('search')}
+              <input id="srv-docker-search" placeholder="Filtrar contenedor o imagen..." />
+            </div>
+            <span id="srv-docker-summary" style="font-size:12.5px;color:var(--text-muted);">Cargando...</span>
+            <button type="button" class="btn btn-sm" id="srv-docker-refresh">${window.icon('refresh')} Actualizar</button>
+          </div>
+          <div id="srv-docker-body" style="color:var(--text-muted);font-size:13px;">Consultando contenedores en ${esc(server.hostname)}...</div>
+          <div id="srv-docker-logs-wrap" style="display:none;margin-top:14px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong id="srv-docker-logs-title" style="font-size:13px;">Logs</strong>
+              <div class="btn-group">
+                <button type="button" class="btn btn-sm" id="srv-docker-logs-refresh">${window.icon('refresh')} Actualizar</button>
+                <button type="button" class="btn btn-sm" id="srv-docker-logs-close">Cerrar logs</button>
+              </div>
+            </div>
+            <pre id="srv-docker-logs-pre" style="margin:0;max-height:280px;overflow:auto;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:10px;font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;word-break:break-word;"></pre>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-close-modal>Cerrar</button>
+        </div>
+      </div>
+      `,
+      (root) => {
+        const bodyEl = root.querySelector('#srv-docker-body');
+        const summaryEl = root.querySelector('#srv-docker-summary');
+        const searchEl = root.querySelector('#srv-docker-search');
+        const refreshBtn = root.querySelector('#srv-docker-refresh');
+        const logsWrap = root.querySelector('#srv-docker-logs-wrap');
+        const logsTitle = root.querySelector('#srv-docker-logs-title');
+        const logsPre = root.querySelector('#srv-docker-logs-pre');
+        const logsRefreshBtn = root.querySelector('#srv-docker-logs-refresh');
+        const logsCloseBtn = root.querySelector('#srv-docker-logs-close');
+
+        async function loadLogs(containerName) {
+          activeLogsContainer = containerName;
+          logsWrap.style.display = 'block';
+          logsTitle.textContent = `Logs · ${containerName}`;
+          logsPre.textContent = 'Cargando logs...';
+          try {
+            const res = await window.Api.get(
+              `/api/servers/${server.id}/docker/logs?container=${encodeURIComponent(containerName)}&lines=150`
+            );
+            logsPre.textContent = res.logs || '(Sin salida de logs)';
+            logsPre.scrollTop = logsPre.scrollHeight;
+          } catch (err) {
+            logsPre.textContent = `Error: ${err.message}`;
+          }
+        }
+
+        function renderTable() {
+          const q = filterText.trim().toLowerCase();
+          const runningCount = containers.filter((c) => c.state === 'running').length;
+          summaryEl.textContent = `${runningCount} activos / ${containers.length} totales`;
+          const filtered = q
+            ? containers.filter(
+                (c) =>
+                  `${c.name || ''} ${c.image || ''} ${c.ports || ''} ${c.status || ''}`.toLowerCase().includes(q)
+              )
+            : containers;
+
+          if (filtered.length === 0) {
+            bodyEl.innerHTML = `<div style="padding:14px 0;color:var(--text-muted);">${containers.length === 0 ? 'No se encontraron contenedores Docker en este servidor.' : 'Ningún contenedor coincide con el filtro.'}</div>`;
+            return;
+          }
+
+          bodyEl.innerHTML = `
+            <div class="table-wrap" style="max-height:420px;overflow:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Contenedor</th>
+                    <th>Imagen</th>
+                    <th>Estado</th>
+                    <th>Puertos</th>
+                    <th style="text-align:right;">Acciones</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${filtered
+                    .map((c) => {
+                      const running = c.state === 'running';
+                      return `
+                        <tr>
+                          <td><strong>${esc(c.name)}</strong></td>
+                          <td style="font-family:var(--mono);font-size:11.5px;color:var(--text-muted);">${esc(c.image)}</td>
+                          <td><span class="uptime-pill ${running ? 'up' : 'down'}">${esc(c.status || c.state)}</span></td>
+                          <td style="font-family:var(--mono);font-size:11px;color:var(--text-dim);max-width:200px;overflow:hidden;text-overflow:ellipsis;" title="${esc(c.ports || '')}">${esc(c.ports || '—')}</td>
+                          <td style="white-space:nowrap;text-align:right;">
+                            ${
+                              running
+                                ? `<button type="button" class="btn btn-sm" data-dc-act="restart" data-dc-name="${esc(c.name)}" title="Reiniciar">${window.icon('refresh')}</button>
+                                   <button type="button" class="btn btn-sm btn-danger" data-dc-act="stop" data-dc-name="${esc(c.name)}" title="Detener">${window.icon('pause')}</button>`
+                                : `<button type="button" class="btn btn-sm btn-primary" data-dc-act="start" data-dc-name="${esc(c.name)}" title="Iniciar">${window.icon('play')}</button>`
+                            }
+                            <button type="button" class="btn btn-sm" data-dc-logs="${esc(c.name)}" title="Ver logs">${window.icon('terminal')}</button>
+                          </td>
+                        </tr>
+                      `;
+                    })
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          `;
+
+          bodyEl.querySelectorAll('[data-dc-act]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const name = btn.getAttribute('data-dc-name');
+              const action = btn.getAttribute('data-dc-act');
+              if (action === 'stop' && !window.confirm(`¿Detener el contenedor "${name}" en ${server.name}?`)) return;
+              btn.disabled = true;
+              try {
+                await window.Api.post(`/api/servers/${server.id}/docker/action`, { container: name, action });
+                toast(`Acción "${action}" ejecutada en ${name}`);
+                await loadContainers();
+              } catch (err) {
+                toast(err.message, 'error');
+                btn.disabled = false;
+              }
+            });
+          });
+
+          bodyEl.querySelectorAll('[data-dc-logs]').forEach((btn) => {
+            btn.addEventListener('click', () => loadLogs(btn.getAttribute('data-dc-logs')));
+          });
+        }
+
+        async function loadContainers() {
+          refreshBtn.disabled = true;
+          summaryEl.textContent = 'Consultando...';
+          try {
+            const res = await window.Api.get(`/api/servers/${server.id}/docker/containers`);
+            if (!res.available || res.error) {
+              containers = [];
+              summaryEl.textContent = 'Sin acceso';
+              bodyEl.innerHTML = `<div style="padding:12px;border-radius:8px;background:rgba(220,53,69,0.1);border:1px solid rgba(220,53,69,0.3);color:var(--down,#f87171);font-size:12.5px;white-space:pre-wrap;word-break:break-word;">${esc(res.error || 'Docker no disponible en este servidor.')}</div>`;
+              return;
+            }
+            containers = res.containers || [];
+            renderTable();
+          } catch (err) {
+            summaryEl.textContent = 'Error';
+            bodyEl.innerHTML = `<div style="padding:12px;border-radius:8px;background:rgba(220,53,69,0.1);border:1px solid rgba(220,53,69,0.3);color:var(--down,#f87171);font-size:12.5px;">${esc(err.message)}</div>`;
+          } finally {
+            refreshBtn.disabled = false;
+          }
+        }
+
+        searchEl.addEventListener('input', (e) => {
+          filterText = e.target.value;
+          renderTable();
+        });
+        refreshBtn.addEventListener('click', loadContainers);
+        logsRefreshBtn.addEventListener('click', () => {
+          if (activeLogsContainer) loadLogs(activeLogsContainer);
+        });
+        logsCloseBtn.addEventListener('click', () => {
+          activeLogsContainer = null;
+          logsWrap.style.display = 'none';
+        });
+
+        loadContainers();
+      }
+    );
+  }
+
   function openServiceLogsModal(monitor) {
     openModal(
       `
@@ -2368,6 +2551,7 @@
           }
           <button class="btn" id="btn-edit-mon">${window.icon('edit')} Editar</button>
           <button class="btn" id="btn-clone-mon">${window.icon('copy')} Clonar</button>
+          ${serverObj ? `<button class="btn" data-open-server-docker="${serverObj.id}">${window.icon('box')} Contenedores</button>` : ''}
           <a class="btn" href="/api/monitors/${selected.id}/heartbeats/csv?range=${encodeURIComponent(state.selectedRange)}" download>${window.icon('download')} CSV</a>
           <button class="btn btn-danger" id="btn-delete-mon">${window.icon('trash')} Eliminar</button>
         </div>
@@ -2679,6 +2863,7 @@
                           <button class="btn btn-sm" data-copy="${esc(sshCmd)}">${window.icon('copy')}</button>
                         </div>
                         <div class="btn-group" style="justify-content:flex-end;">
+                          <button class="btn btn-sm" data-open-server-docker="${s.id}">${window.icon('box')} Contenedores</button>
                           <button class="btn btn-sm btn-info" data-agent-server="${s.id}">${window.icon('terminal')} Agente</button>
                           <button class="btn btn-sm" data-edit-server="${s.id}">${window.icon('edit')} Editar</button>
                           <button class="btn btn-sm btn-danger" data-del-server="${s.id}">${window.icon('trash')}</button>
@@ -3666,6 +3851,12 @@
       });
     });
 
+    document.querySelectorAll('[data-open-server-docker]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = state.servers.find((item) => item.id === Number(btn.getAttribute('data-open-server-docker')));
+        if (s) openServerDockerModal(s);
+      });
+    });
     document.querySelectorAll('[data-edit-server]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const s = state.servers.find((item) => item.id === Number(btn.getAttribute('data-edit-server')));

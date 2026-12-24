@@ -26,7 +26,12 @@ const { MONITOR_TYPES, NOTIFICATION_TYPES } = require('./config');
 const { isMonitorInMaintenance } = require('./monitorEngine');
 const { sendTestNotification } = require('./notifications');
 const { collectSystemStats } = require('./systemStats');
-const { listDockerContainers } = require('./dockerDiscovery');
+const {
+  listDockerContainers,
+  listServerDockerContainers,
+  runServerDockerAction,
+  fetchServerDockerLogs,
+} = require('./dockerDiscovery');
 const {
   ENGINES,
   DEFAULT_REMOTE_DIR,
@@ -1238,6 +1243,58 @@ function createApiHandler({ monitorEngine, backupScheduler, emitEvent }) {
       if (method === 'GET' && pathname === '/api/docker/containers') {
         const result = await listDockerContainers();
         sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
+
+      const srvDockerListMatch = matchRoute(pathname, '/api/servers/:id/docker/containers');
+      if (srvDockerListMatch && method === 'GET') {
+        const id = Number.parseInt(srvDockerListMatch.id, 10);
+        const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
+        if (!server) {
+          sendError(res, 404, 'Servidor no encontrado.');
+          return true;
+        }
+        const result = await listServerDockerContainers(server);
+        sendJson(res, 200, { ok: true, server: { id: server.id, name: server.name, hostname: server.hostname }, ...result });
+        return true;
+      }
+
+      const srvDockerActionMatch = matchRoute(pathname, '/api/servers/:id/docker/action');
+      if (srvDockerActionMatch && method === 'POST') {
+        const id = Number.parseInt(srvDockerActionMatch.id, 10);
+        const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
+        if (!server) {
+          sendError(res, 404, 'Servidor no encontrado.');
+          return true;
+        }
+        const body = await readJsonBody(req);
+        try {
+          const result = await runServerDockerAction(server, body.container, body.action);
+          sendJson(res, 200, result);
+        } catch (err) {
+          const msg = err.message || 'Error ejecutando acción Docker.';
+          sendError(res, /inválid|no válid/i.test(msg) ? 400 : 502, msg);
+        }
+        return true;
+      }
+
+      const srvDockerLogsMatch = matchRoute(pathname, '/api/servers/:id/docker/logs');
+      if (srvDockerLogsMatch && method === 'GET') {
+        const id = Number.parseInt(srvDockerLogsMatch.id, 10);
+        const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
+        if (!server) {
+          sendError(res, 404, 'Servidor no encontrado.');
+          return true;
+        }
+        const container = urlObj.searchParams.get('container') || '';
+        const lines = toInt(urlObj.searchParams.get('lines'), 120, 10, 500);
+        try {
+          const result = await fetchServerDockerLogs(server, container, lines);
+          sendJson(res, 200, result);
+        } catch (err) {
+          const msg = err.message || 'Error consultando logs Docker.';
+          sendError(res, /inválid/i.test(msg) ? 400 : 502, msg);
+        }
         return true;
       }
 
