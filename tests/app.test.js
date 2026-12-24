@@ -13,7 +13,19 @@ process.env.DATA_DIR = tmpDir;
 const { createApp } = require('../server');
 const { closeDb } = require('../src/db');
 const { isStatusCodeAccepted, isSafeHostname, isSafeContainerName, slugify } = require('../src/utils');
-const { buildBackupCommand, buildSshArgs, shq, sanitizeName, DEFAULT_REMOTE_DIR } = require('../src/backupEngine');
+const {
+  buildBackupCommand,
+  buildCleanupCommand,
+  buildListDatabasesCommand,
+  buildSshArgs,
+  encryptSecret,
+  decryptSecret,
+  shq,
+  sanitizeName,
+  DEFAULT_REMOTE_DIR,
+} = require('../src/backupEngine');
+const { computeNextRunAt } = require('../src/backupScheduler');
+const { dispatchBackupNotification } = require('../src/notifications');
 
 test('motor de backups: comandos remotos seguros y bien escapados', () => {
   // Escapado de comillas simples para shell POSIX
@@ -124,6 +136,58 @@ test('motor de backups: un fallo SSH nunca guarda la contraseña en el mensaje',
   assert.ok(String(error.message).length > 0);
 });
 
+test('programador de backups: cifrado, retención, discovery y próximo disparo', () => {
+  const secret = 'clave-de-prueba-super-segura';
+  const enc = encryptSecret('mi$Pass#2026', secret);
+  assert.ok(enc.startsWith('enc:v1:'));
+  assert.ok(!enc.includes('mi$Pass#2026'));
+  assert.equal(decryptSecret(enc, secret), 'mi$Pass#2026');
+  assert.equal(decryptSecret(enc, 'clave-incorrecta'), '');
+  assert.equal(encryptSecret('', secret), '');
+
+  const cleanup = buildCleanupCommand({ dir: '/var/backups/kumapanel/srv', ext: 'dump', retentionDays: 14 });
+  assert.ok(cleanup.includes("find '/var/backups/kumapanel/srv' -maxdepth 1 -type f -name '*.dump' -mtime +14 -delete"));
+  const cleanupGz = buildCleanupCommand({ dir: '/var/backups/kumapanel/srv', ext: 'sql.gz', retentionDays: 7 });
+  assert.ok(cleanupGz.includes("*.sql") && cleanupGz.includes("*.sql.gz"));
+  assert.equal(buildCleanupCommand({ dir: '/var/backups/kumapanel/srv', ext: 'sql', retentionDays: 0 }), '');
+
+  const myGz = buildBackupCommand({
+    engine: 'mysql',
+    databaseName: 'shop',
+    dbHost: '127.0.0.1',
+    dbPort: 3306,
+    dbUser: 'root',
+    dbPassword: 'pw',
+    filePath: '/var/backups/kumapanel/x/shop.sql.gz',
+    compress: true,
+  });
+  assert.ok(myGz.includes('set -o pipefail;'));
+  assert.ok(myGz.includes('| gzip -c >'));
+  assert.ok(myGz.includes('shop.sql.gz'));
+
+  const pgList = buildListDatabasesCommand({ engine: 'postgres', dbHost: '127.0.0.1', dbPort: 5432, dbUser: 'postgres', dbPassword: 'pw' });
+  assert.ok(pgList.includes("PGPASSWORD='pw'"));
+  assert.ok(pgList.includes('pg_database'));
+
+  const myList = buildListDatabasesCommand({ engine: 'mysql', dbHost: '127.0.0.1', dbPort: 3306, dbUser: 'root', dbPassword: 'pw' });
+  assert.ok(myList.includes("MYSQL_PWD='pw'"));
+  assert.ok(myList.includes('SHOW DATABASES'));
+
+  const base = new Date('2026-12-24T10:30:00.000Z');
+  const intervalNext = computeNextRunAt({ frequency: 'interval', interval_hours: 6 }, base);
+  assert.equal(Date.parse(intervalNext) - base.getTime(), 6 * 3600 * 1000);
+
+  const hourlyNext = computeNextRunAt({ frequency: 'hourly', run_time: '00:15' }, base);
+  assert.ok(Date.parse(hourlyNext) > base.getTime());
+
+  const dailyNext = computeNextRunAt({ frequency: 'daily', run_time: '03:00' }, base);
+  assert.ok(Date.parse(dailyNext) > base.getTime());
+
+  const weeklyNext = computeNextRunAt({ frequency: 'weekly', day_of_week: 1, run_time: '02:00' }, base);
+  assert.ok(Date.parse(weeklyNext) > base.getTime());
+  assert.equal(new Date(weeklyNext).getDay(), 1);
+});
+
 test('utilidades de validación y parseo', () => {
   assert.equal(isStatusCodeAccepted(200, '200-299'), true);
   assert.equal(isStatusCodeAccepted(204, '200-299'), true);
@@ -230,6 +294,7 @@ test('flujo completo API: auth, monitores reales, push, mantenimiento, status pa
       interval_sec: 120,
     });
     assert.equal(pushMon.status, 201);
+    const pushMonId = pushMon.json.monitor.id;
     const token = pushMon.json.monitor.push_token;
     assert.ok(token);
 
@@ -360,6 +425,82 @@ test('flujo completo API: auth, monitores reales, push, mantenimiento, status pa
     assert.equal(bkDel.status, 200);
     const bkMissing = await req('DELETE', `/api/backups/${bkId}`);
     assert.equal(bkMissing.status, 404);
+
+    // --- TAREAS PROGRAMADAS DE BACKUP ---
+    const schCreate = await req('POST', '/api/backup-schedules', {
+      name: 'Postgres Diario',
+      server_id: serverId,
+      engine: 'postgres',
+      db_host: '127.0.0.1',
+      db_port: 5432,
+      db_user: 'postgres',
+      db_password: 'secreta_no_exponer',
+      databases: ['app_prod', 'analytics'],
+      frequency: 'daily',
+      run_time: '02:30',
+      retention_days: 14,
+      enabled: true,
+    });
+    assert.equal(schCreate.status, 201);
+    const sch = schCreate.json.schedule;
+    assert.equal(sch.name, 'Postgres Diario');
+    assert.equal(sch.has_password, true);
+    assert.equal(sch.db_password_enc, undefined);
+    assert.equal(sch.db_password, undefined);
+    assert.ok(sch.next_run_at);
+
+    const schList = await req('GET', '/api/backup-schedules');
+    assert.equal(schList.status, 200);
+    assert.ok(schList.json.schedules.some((item) => item.id === sch.id));
+
+    const schUpdate = await req('PUT', `/api/backup-schedules/${sch.id}`, {
+      engine: 'mysql',
+      db_port: 3306,
+      frequency: 'weekly',
+      day_of_week: 5,
+      retention_days: 30,
+    });
+    assert.equal(schUpdate.status, 200);
+    assert.equal(schUpdate.json.schedule.engine, 'mysql');
+    assert.equal(schUpdate.json.schedule.has_password, true); // mantiene contraseña si no se envía una nueva
+
+    const schPause = await req('POST', `/api/backup-schedules/${sch.id}/toggle`);
+    assert.equal(schPause.status, 200);
+    assert.equal(schPause.json.schedule.enabled, false);
+    assert.equal(schPause.json.schedule.next_run_at, null);
+
+    const schResume = await req('POST', `/api/backup-schedules/${sch.id}/toggle`);
+    assert.equal(schResume.status, 200);
+    assert.equal(schResume.json.schedule.enabled, true);
+    assert.ok(schResume.json.schedule.next_run_at);
+
+    const discBad = await req('POST', '/api/backups/discover', {
+      server_id: serverId,
+      engine: 'oracle',
+      db_user: 'sys',
+    });
+    assert.equal(discBad.status, 400);
+
+    // Notificación de fallo de backup usa los canales por defecto (local)
+    let loggedBackupAlert = null;
+    await dispatchBackupNotification(
+      {
+        title: '[Backup fallido] srv-test (MySQL)',
+        message: 'Falló db_ventas: Connection refused',
+        serverName: 'srv-test',
+        engine: 'MySQL',
+      },
+      (log) => {
+        loggedBackupAlert = log;
+      }
+    );
+    assert.ok(loggedBackupAlert);
+    assert.equal(loggedBackupAlert.status, 'down');
+    assert.equal(loggedBackupAlert.ok, 1);
+
+    const schDel = await req('DELETE', `/api/backup-schedules/${sch.id}`);
+    assert.equal(schDel.status, 200);
+    assert.equal((await req('DELETE', `/api/backup-schedules/${sch.id}`)).status, 404);
 
     // --- CONTROL DE SERVICIOS (docker / systemd) ---
     const svcPut = await req('PUT', `/api/monitors/${pushMonId}`, {

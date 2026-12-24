@@ -359,9 +359,76 @@ async function sendTestNotification(channel) {
   }
 }
 
+async function dispatchBackupNotification({ title, message, serverName = '', engine = '', status = 'down' }, onLog = null) {
+  const db = getDb();
+  const channels = db.prepare('SELECT * FROM notifications WHERE active = 1 AND is_default = 1').all();
+  const payload = {
+    title: title || `[Backup fallido] ${serverName || 'Servidor'}`,
+    message,
+    status,
+    monitor: serverName ? { id: 0, name: `Backup ${engine || 'DB'} · ${serverName}`, type: 'backup', url: '' } : null,
+    pingMs: null,
+    time: nowIso(),
+  };
+
+  for (const channel of channels) {
+    try {
+      const responseText = await deliverNotification(channel, payload);
+      const id = logNotification({
+        notificationId: channel.id,
+        notificationName: channel.name,
+        monitorName: payload.monitor?.name || 'Backup',
+        status,
+        eventType: 'backup_failure',
+        message,
+        ok: true,
+        responseText,
+      });
+      if (onLog) {
+        onLog({
+          id,
+          notification_id: channel.id,
+          notification_name: channel.name,
+          monitor_name: payload.monitor?.name || 'Backup',
+          status,
+          message,
+          ok: 1,
+          created_at: payload.time,
+        });
+      }
+    } catch (err) {
+      const errMsg = err?.message || String(err);
+      const id = logNotification({
+        notificationId: channel.id,
+        notificationName: channel.name,
+        monitorName: payload.monitor?.name || 'Backup',
+        status,
+        eventType: 'backup_failure',
+        message,
+        ok: false,
+        responseText: errMsg,
+      });
+      if (onLog) {
+        onLog({
+          id,
+          notification_id: channel.id,
+          notification_name: channel.name,
+          monitor_name: payload.monitor?.name || 'Backup',
+          status,
+          message,
+          ok: 0,
+          response_text: errMsg,
+          created_at: payload.time,
+        });
+      }
+    }
+  }
+}
+
 module.exports = {
   logNotification,
   deliverNotification,
   dispatchMonitorNotification,
+  dispatchBackupNotification,
   sendTestNotification,
 };

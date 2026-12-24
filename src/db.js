@@ -253,6 +253,33 @@ function createSchema(db) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_backups_created_at ON backups(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS backup_schedules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      server_id INTEGER NOT NULL,
+      engine TEXT NOT NULL DEFAULT 'postgres',
+      db_host TEXT DEFAULT '127.0.0.1',
+      db_port INTEGER DEFAULT NULL,
+      db_user TEXT NOT NULL,
+      db_password_enc TEXT DEFAULT '',
+      databases TEXT NOT NULL DEFAULT '[]',
+      remote_dir TEXT DEFAULT '/var/backups/kumapanel',
+      frequency TEXT NOT NULL DEFAULT 'daily',
+      interval_hours INTEGER DEFAULT 24,
+      run_time TEXT DEFAULT '02:00',
+      day_of_week INTEGER DEFAULT 1,
+      retention_days INTEGER DEFAULT 14,
+      enabled INTEGER DEFAULT 1,
+      last_run_at TEXT DEFAULT NULL,
+      last_status TEXT DEFAULT NULL,
+      next_run_at TEXT DEFAULT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_backup_schedules_next_run ON backup_schedules(enabled, next_run_at);
   `);
 
   // Migraciones seguras para bases de datos existentes
@@ -278,6 +305,8 @@ function createSchema(db) {
   ensureColumn('monitors', 'service_name', "TEXT DEFAULT ''");
 
   ensureColumn('backups', 'engine', "TEXT DEFAULT ''");
+  ensureColumn('backups', 'schedule_id', 'INTEGER DEFAULT NULL');
+  ensureColumn('backup_schedules', 'compress', 'INTEGER DEFAULT 1');
 
   // Asegurar índice único parcial en agent_token y rellenar tokens faltantes
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_agent_token ON servers(agent_token) WHERE agent_token IS NOT NULL');

@@ -7,6 +7,7 @@ const { HOST, PORT, PUBLIC_DIR } = require('./src/config');
 const { getDb, closeDb } = require('./src/db');
 const { hasAnyUser, isAuthEnabled, getSessionUser } = require('./src/auth');
 const { MonitorEngine } = require('./src/monitorEngine');
+const { BackupScheduler } = require('./src/backupScheduler');
 const { collectSystemStats } = require('./src/systemStats');
 const { createApiHandler, getStatusPageSlugByHost } = require('./src/routes');
 const { getMimeType, sendError } = require('./src/utils');
@@ -114,7 +115,8 @@ function createApp() {
   };
 
   const monitorEngine = new MonitorEngine({ emitEvent });
-  const handleApi = createApiHandler({ monitorEngine, emitEvent });
+  const backupScheduler = new BackupScheduler({ emitEvent });
+  const handleApi = createApiHandler({ monitorEngine, backupScheduler, emitEvent });
 
   const server = http.createServer(async (req, res) => {
     const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -199,9 +201,11 @@ function createApp() {
   return {
     server,
     monitorEngine,
+    backupScheduler,
     sseHub,
     start(port = PORT, host = HOST) {
       monitorEngine.start();
+      backupScheduler.start();
       return new Promise((resolve) => {
         server.listen(port, host, () => {
           resolve(server.address());
@@ -210,6 +214,7 @@ function createApp() {
     },
     stop() {
       monitorEngine.stop();
+      backupScheduler.stop();
       clearInterval(statsTimer);
       clearInterval(pingTimer);
       sseHub.closeAll();

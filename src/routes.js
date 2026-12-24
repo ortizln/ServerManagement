@@ -31,8 +31,16 @@ const {
   ENGINES,
   DEFAULT_REMOTE_DIR,
   DEFAULT_PORTS,
-  executeRemoteBackup,
+  getBackupSecret,
+  encryptSecret,
+  listRemoteDatabases,
 } = require('./backupEngine');
+const {
+  FREQUENCIES,
+  computeNextRunAt,
+  processBackupQueue,
+  getAllBackupSchedules,
+} = require('./backupScheduler');
 const {
   ACTIONS: SERVICE_ACTIONS,
   resolveServiceTarget,
@@ -392,61 +400,6 @@ function getGlobalIncidents(limit = 80) {
     .all(limit);
 }
 
-/**
- * Ejecuta en segundo plano la cola de backups de una petición y actualiza
- * la bitácora (running → completed/failed) emitiendo eventos SSE.
- */
-async function processBackupQueue(rows, options, emitEvent) {
-  const { server, engine, dbHost, dbPort, dbUser, dbPassword, remoteDir, type } = options;
-  const db = getDb();
-
-  for (const row of rows) {
-    const startedMs = Date.now();
-    try {
-      const result = await executeRemoteBackup({
-        server,
-        engine,
-        databaseName: row.database_name,
-        dbHost,
-        dbPort,
-        dbUser,
-        dbPassword,
-        remoteDir,
-      });
-      const finishedAt = nowIso();
-      db.prepare(
-        `UPDATE backups SET status = 'completed', finished_at = ?, duration_ms = ?,
-           file_path = ?, file_size_bytes = ?, message = ? WHERE id = ?`
-      ).run(
-        finishedAt,
-        Date.now() - startedMs,
-        result.filePath,
-        result.sizeBytes,
-        'Backup completado correctamente.',
-        row.id
-      );
-    } catch (err) {
-      const finishedAt = nowIso();
-      db.prepare(
-        `UPDATE backups SET status = 'failed', finished_at = ?, duration_ms = ?,
-           file_path = ?, message = ? WHERE id = ?`
-      ).run(
-        finishedAt,
-        Date.now() - startedMs,
-        err.filePath || '',
-        String(err.message || 'Error desconocido durante el backup.'),
-        row.id
-      );
-    }
-    const updated = db.prepare('SELECT * FROM backups WHERE id = ?').get(row.id);
-    try {
-      emitEvent('backup_updated', { backup: updated, type: type || row.type });
-    } catch {
-      // ignore
-    }
-  }
-}
-
 function validateMonitorPayload(body, isUpdate = false) {
   const errors = [];
   const name = String(body.name || '').trim();
@@ -507,7 +460,7 @@ function buildBootstrapData(monitorEngine, currentUserId = null) {
   };
 }
 
-function createApiHandler({ monitorEngine, emitEvent }) {
+function createApiHandler({ monitorEngine, backupScheduler, emitEvent }) {
   return async function handleApi(req, res, urlObj) {
     const pathname = urlObj.pathname;
     const method = req.method.toUpperCase();
@@ -1635,6 +1588,8 @@ function createApiHandler({ monitorEngine, emitEvent }) {
         const type = body.type === 'automatico' ? 'automatico' : 'manual';
         const remoteDir = String(body.remote_dir || '').trim() || DEFAULT_REMOTE_DIR;
         const dbPort = toInt(body.db_port, DEFAULT_PORTS[engine], 1, 65535);
+        const retentionDays = toInt(body.retention_days, 0, 0, 3650);
+        const compress = body.compress === false ? false : true;
         const ts = nowIso();
         const insert = db.prepare(
           `INSERT INTO backups (server_id, server_name, database_name, engine, type, status, started_at, message, created_at)
@@ -1657,6 +1612,8 @@ function createApiHandler({ monitorEngine, emitEvent }) {
             dbUser,
             dbPassword: String(body.db_password || ''),
             remoteDir,
+            retentionDays,
+            compress,
             type,
           },
           emitEvent
@@ -1664,6 +1621,304 @@ function createApiHandler({ monitorEngine, emitEvent }) {
 
         sendJson(res, 202, { ok: true, backups: created, remoteDir });
         return true;
+      }
+
+      // Detectar bases de datos disponibles en un servidor remoto vía SSH
+      if (method === 'POST' && pathname === '/api/backups/discover') {
+        const body = await readJsonBody(req);
+        const serverId = toInt(body.server_id, null);
+        const engine = String(body.engine || 'postgres').toLowerCase();
+        const dbUser = String(body.db_user || '').trim();
+        if (!serverId) {
+          sendError(res, 400, 'Indica el servidor donde buscar bases de datos.');
+          return true;
+        }
+        if (!ENGINES.has(engine)) {
+          sendError(res, 400, `Motor de base de datos no válido: ${engine}`);
+          return true;
+        }
+        if (!dbUser) {
+          sendError(res, 400, 'El usuario de la base de datos es obligatorio.');
+          return true;
+        }
+        const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+        if (!server) {
+          sendError(res, 404, 'Servidor no encontrado.');
+          return true;
+        }
+        try {
+          const result = await listRemoteDatabases({
+            server,
+            engine,
+            dbHost: String(body.db_host || '').trim() || '127.0.0.1',
+            dbPort: toInt(body.db_port, DEFAULT_PORTS[engine], 1, 65535),
+            dbUser,
+            dbPassword: String(body.db_password || ''),
+          });
+          sendJson(res, 200, { ok: true, databases: result.databases });
+        } catch (err) {
+          sendError(res, 502, err.message);
+        }
+        return true;
+      }
+
+      // --- TAREAS PROGRAMADAS DE BACKUP ---
+      if (method === 'GET' && pathname === '/api/backup-schedules') {
+        sendJson(res, 200, { ok: true, schedules: getAllBackupSchedules() });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/backup-schedules') {
+        const body = await readJsonBody(req);
+        const name = String(body.name || '').trim();
+        const serverId = toInt(body.server_id, null);
+        const engine = String(body.engine || 'postgres').toLowerCase();
+        const dbUser = String(body.db_user || '').trim();
+        const databases = (Array.isArray(body.databases) ? body.databases : String(body.databases || '').split(/[\n,]/))
+          .map((d) => String(d || '').trim())
+          .filter(Boolean);
+        const frequency = String(body.frequency || 'daily').toLowerCase();
+
+        if (!name) {
+          sendError(res, 400, 'El nombre de la tarea programada es obligatorio.');
+          return true;
+        }
+        if (!serverId) {
+          sendError(res, 400, 'Selecciona un servidor para la tarea programada.');
+          return true;
+        }
+        const server = db.prepare('SELECT id FROM servers WHERE id = ?').get(serverId);
+        if (!server) {
+          sendError(res, 404, 'Servidor no encontrado.');
+          return true;
+        }
+        if (!ENGINES.has(engine)) {
+          sendError(res, 400, `Motor de base de datos no válido: ${engine}`);
+          return true;
+        }
+        if (!dbUser) {
+          sendError(res, 400, 'El usuario de la base de datos es obligatorio.');
+          return true;
+        }
+        if (databases.length === 0) {
+          sendError(res, 400, 'Indica al menos una base de datos para respaldar.');
+          return true;
+        }
+        if (!FREQUENCIES.has(frequency)) {
+          sendError(res, 400, `Frecuencia no válida: ${frequency}`);
+          return true;
+        }
+
+        const runTime = /^\d{1,2}:\d{2}$/.test(String(body.run_time || '').trim()) ? String(body.run_time).trim() : '02:00';
+        const intervalHours = toInt(body.interval_hours, 24, 1, 720);
+        const dayOfWeek = toInt(body.day_of_week, 1, 0, 6);
+        const retentionDays = toInt(body.retention_days, 14, 0, 3650);
+        const compress = body.compress === false ? 0 : 1;
+        const enabled = body.enabled === false ? 0 : 1;
+        const secret = getBackupSecret(
+          (k, fb) => {
+            const r = db.prepare('SELECT value FROM settings WHERE key = ?').get(k);
+            return r ? r.value : fb;
+          },
+          setSetting
+        );
+        const passwordEnc = encryptSecret(body.db_password || '', secret);
+        const ts = nowIso();
+        const nextRunAt = enabled
+          ? computeNextRunAt({ frequency, run_time: runTime, interval_hours: intervalHours, day_of_week: dayOfWeek })
+          : null;
+
+        const info = db
+          .prepare(
+            `INSERT INTO backup_schedules
+              (name, server_id, engine, db_host, db_port, db_user, db_password_enc, databases, remote_dir,
+               frequency, interval_hours, run_time, day_of_week, retention_days, compress, enabled, next_run_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            name,
+            serverId,
+            engine,
+            String(body.db_host || '').trim() || '127.0.0.1',
+            toInt(body.db_port, DEFAULT_PORTS[engine], 1, 65535),
+            dbUser,
+            passwordEnc,
+            JSON.stringify(databases),
+            String(body.remote_dir || '').trim() || DEFAULT_REMOTE_DIR,
+            frequency,
+            intervalHours,
+            runTime,
+            dayOfWeek,
+            retentionDays,
+            compress,
+            enabled,
+            nextRunAt,
+            ts,
+            ts
+          );
+        const all = getAllBackupSchedules();
+        emitEvent('backup_schedules_changed', { schedules: all });
+        sendJson(res, 201, { ok: true, schedule: all.find((s) => s.id === Number(info.lastInsertRowid)) });
+        return true;
+      }
+
+      const bksToggleMatch = matchRoute(pathname, '/api/backup-schedules/:id/toggle');
+      if (bksToggleMatch && method === 'POST') {
+        const id = Number.parseInt(bksToggleMatch.id, 10);
+        const existing = db.prepare('SELECT * FROM backup_schedules WHERE id = ?').get(id);
+        if (!existing) {
+          sendError(res, 404, 'Tarea programada no encontrada.');
+          return true;
+        }
+        const nextEnabled = existing.enabled ? 0 : 1;
+        const nextRunAt = nextEnabled ? computeNextRunAt(existing) : null;
+        db.prepare('UPDATE backup_schedules SET enabled = ?, next_run_at = ?, updated_at = ? WHERE id = ?').run(
+          nextEnabled,
+          nextRunAt,
+          nowIso(),
+          id
+        );
+        const all = getAllBackupSchedules();
+        emitEvent('backup_schedules_changed', { schedules: all });
+        sendJson(res, 200, { ok: true, schedule: all.find((s) => s.id === id) });
+        return true;
+      }
+
+      const bksRunMatch = matchRoute(pathname, '/api/backup-schedules/:id/run');
+      if (bksRunMatch && method === 'POST') {
+        const id = Number.parseInt(bksRunMatch.id, 10);
+        const existing = db.prepare('SELECT id FROM backup_schedules WHERE id = ?').get(id);
+        if (!existing) {
+          sendError(res, 404, 'Tarea programada no encontrada.');
+          return true;
+        }
+        if (!backupScheduler) {
+          sendError(res, 500, 'El programador de backups no está disponible.');
+          return true;
+        }
+        try {
+          const result = await backupScheduler.triggerSchedule(id, { type: 'manual' });
+          sendJson(res, 202, { ok: true, backups: result.backups });
+        } catch (err) {
+          sendError(res, 409, err.message);
+        }
+        return true;
+      }
+
+      const bksMatch = matchRoute(pathname, '/api/backup-schedules/:id');
+      if (bksMatch) {
+        const id = Number.parseInt(bksMatch.id, 10);
+        const existing = db.prepare('SELECT * FROM backup_schedules WHERE id = ?').get(id);
+        if (!existing) {
+          sendError(res, 404, 'Tarea programada no encontrada.');
+          return true;
+        }
+        if (method === 'PUT') {
+          const body = await readJsonBody(req);
+          const name = body.name !== undefined ? String(body.name || '').trim() : existing.name;
+          const serverId = body.server_id !== undefined ? toInt(body.server_id, null) : existing.server_id;
+          const engine = body.engine !== undefined ? String(body.engine || '').toLowerCase() : existing.engine;
+          const dbUser = body.db_user !== undefined ? String(body.db_user || '').trim() : existing.db_user;
+          const frequency = body.frequency !== undefined ? String(body.frequency || '').toLowerCase() : existing.frequency;
+          const databases =
+            body.databases !== undefined
+              ? (Array.isArray(body.databases) ? body.databases : String(body.databases || '').split(/[\n,]/))
+                  .map((d) => String(d || '').trim())
+                  .filter(Boolean)
+              : parseJsonSafe(existing.databases, []);
+
+          if (!name) {
+            sendError(res, 400, 'El nombre de la tarea programada es obligatorio.');
+            return true;
+          }
+          if (!serverId || !db.prepare('SELECT id FROM servers WHERE id = ?').get(serverId)) {
+            sendError(res, 400, 'El servidor seleccionado no existe.');
+            return true;
+          }
+          if (!ENGINES.has(engine)) {
+            sendError(res, 400, `Motor de base de datos no válido: ${engine}`);
+            return true;
+          }
+          if (!dbUser) {
+            sendError(res, 400, 'El usuario de la base de datos es obligatorio.');
+            return true;
+          }
+          if (!Array.isArray(databases) || databases.length === 0) {
+            sendError(res, 400, 'Indica al menos una base de datos para respaldar.');
+            return true;
+          }
+          if (!FREQUENCIES.has(frequency)) {
+            sendError(res, 400, `Frecuencia no válida: ${frequency}`);
+            return true;
+          }
+
+          let passwordEnc = existing.db_password_enc;
+          if (body.clear_password) {
+            passwordEnc = '';
+          } else if (body.db_password !== undefined && String(body.db_password) !== '') {
+            const secret = getBackupSecret(
+              (k, fb) => {
+                const r = db.prepare('SELECT value FROM settings WHERE key = ?').get(k);
+                return r ? r.value : fb;
+              },
+              setSetting
+            );
+            passwordEnc = encryptSecret(body.db_password, secret);
+          }
+
+          const runTime =
+            body.run_time !== undefined && /^\d{1,2}:\d{2}$/.test(String(body.run_time).trim())
+              ? String(body.run_time).trim()
+              : existing.run_time || '02:00';
+          const intervalHours =
+            body.interval_hours !== undefined ? toInt(body.interval_hours, 24, 1, 720) : existing.interval_hours || 24;
+          const dayOfWeek = body.day_of_week !== undefined ? toInt(body.day_of_week, 1, 0, 6) : existing.day_of_week ?? 1;
+          const retentionDays =
+            body.retention_days !== undefined ? toInt(body.retention_days, 14, 0, 3650) : existing.retention_days ?? 14;
+          const compress = body.compress !== undefined ? (body.compress ? 1 : 0) : existing.compress ?? 1;
+          const enabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing.enabled;
+          const nextRunAt = enabled
+            ? computeNextRunAt({ frequency, run_time: runTime, interval_hours: intervalHours, day_of_week: dayOfWeek })
+            : null;
+
+          db.prepare(
+            `UPDATE backup_schedules SET
+               name = ?, server_id = ?, engine = ?, db_host = ?, db_port = ?, db_user = ?, db_password_enc = ?,
+               databases = ?, remote_dir = ?, frequency = ?, interval_hours = ?, run_time = ?, day_of_week = ?,
+               retention_days = ?, compress = ?, enabled = ?, next_run_at = ?, updated_at = ?
+             WHERE id = ?`
+          ).run(
+            name,
+            serverId,
+            engine,
+            body.db_host !== undefined ? String(body.db_host || '').trim() || '127.0.0.1' : existing.db_host,
+            body.db_port !== undefined ? toInt(body.db_port, DEFAULT_PORTS[engine], 1, 65535) : existing.db_port,
+            dbUser,
+            passwordEnc,
+            JSON.stringify(databases),
+            body.remote_dir !== undefined ? String(body.remote_dir || '').trim() || DEFAULT_REMOTE_DIR : existing.remote_dir,
+            frequency,
+            intervalHours,
+            runTime,
+            dayOfWeek,
+            retentionDays,
+            compress,
+            enabled,
+            nextRunAt,
+            nowIso(),
+            id
+          );
+          const all = getAllBackupSchedules();
+          emitEvent('backup_schedules_changed', { schedules: all });
+          sendJson(res, 200, { ok: true, schedule: all.find((s) => s.id === id) });
+          return true;
+        }
+        if (method === 'DELETE') {
+          db.prepare('DELETE FROM backup_schedules WHERE id = ?').run(id);
+          emitEvent('backup_schedules_changed', { schedules: getAllBackupSchedules() });
+          sendJson(res, 200, { ok: true });
+          return true;
+        }
       }
 
       const backupMatch = matchRoute(pathname, '/api/backups/:id');

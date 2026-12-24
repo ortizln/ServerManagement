@@ -11,6 +11,7 @@
 
 const { execFile } = require('child_process');
 const { promisify } = require('util');
+const crypto = require('node:crypto');
 
 const execFileAsync = promisify(execFile);
 
@@ -18,6 +19,56 @@ const DEFAULT_REMOTE_DIR = '/var/backups/kumapanel';
 const ENGINES = new Set(['postgres', 'mysql']);
 const DEFAULT_PORTS = { postgres: 5432, mysql: 3306 };
 const SSH_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutos por base de datos
+const DISCOVER_TIMEOUT_MS = 20 * 1000;
+
+function deriveEncryptionKey(secret) {
+  return crypto.createHash('sha256').update(String(secret)).digest();
+}
+
+function getBackupSecret(getSetting, setSetting) {
+  if (process.env.BACKUP_SECRET) {
+    return process.env.BACKUP_SECRET;
+  }
+  let stored = getSetting('backup_encryption_key', '');
+  if (!stored) {
+    stored = crypto.randomBytes(32).toString('hex');
+    setSetting('backup_encryption_key', stored);
+  }
+  return stored;
+}
+
+/** Cifra una contraseña de BD con AES-256-GCM para guardarla en SQLite. */
+function encryptSecret(plain, secret) {
+  const text = String(plain ?? '');
+  if (!text) return '';
+  const key = deriveEncryptionKey(secret);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
+}
+
+/** Descifra una contraseña previamente cifrada con encryptSecret. */
+function decryptSecret(stored, secret) {
+  const value = String(stored ?? '');
+  if (!value) return '';
+  if (!value.startsWith('enc:v1:')) return '';
+  const parts = value.split(':');
+  if (parts.length !== 5) return '';
+  try {
+    const key = deriveEncryptionKey(secret);
+    const iv = Buffer.from(parts[2], 'base64');
+    const tag = Buffer.from(parts[3], 'base64');
+    const encrypted = Buffer.from(parts[4], 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(encrypted), decipher.final()]);
+    return plain.toString('utf8');
+  } catch {
+    return '';
+  }
+}
 
 /** Escapa un valor para usarlo como argumento literal en un shell remoto (POSIX). */
 function shq(value) {
@@ -40,7 +91,7 @@ function sanitizeName(value) {
  * La contraseña viaja como variable de entorno (PGPASSWORD / MYSQL_PWD)
  * para que no aparezca en la lista de procesos del servidor remoto.
  */
-function buildBackupCommand({ engine, databaseName, dbHost, dbPort, dbUser, dbPassword, filePath }) {
+function buildBackupCommand({ engine, databaseName, dbHost, dbPort, dbUser, dbPassword, filePath, compress = false }) {
   const host = shq(dbHost || '127.0.0.1');
   const port = Number(dbPort) || DEFAULT_PORTS[engine] || 5432;
   const user = shq(dbUser || (engine === 'mysql' ? 'root' : 'postgres'));
@@ -49,12 +100,40 @@ function buildBackupCommand({ engine, databaseName, dbHost, dbPort, dbUser, dbPa
   const pwd = dbPassword ? (engine === 'mysql' ? `MYSQL_PWD=${shq(dbPassword)} ` : `PGPASSWORD=${shq(dbPassword)} `) : '';
 
   if (engine === 'mysql') {
-    return (
+    const dump =
       `${pwd}mysqldump -h ${host} --port=${port} -u ${user} ` +
-      `--single-transaction --routines --triggers --events ${db} > ${file}`
-    );
+      `--single-transaction --routines --triggers --events ${db}`;
+    return compress ? `set -o pipefail; ${dump} | gzip -c > ${file}` : `${dump} > ${file}`;
   }
   return `${pwd}pg_dump -h ${host} -p ${port} -U ${user} -Fc -f ${file} ${db}`;
+}
+
+/**
+ * Construye el comando para eliminar dumps antiguos según retención en días.
+ * Solo actúa dentro del directorio de backup del servidor y sobre archivos .dump/.sql.
+ */
+function buildCleanupCommand({ dir, ext, retentionDays }) {
+  const days = Number.parseInt(retentionDays, 10);
+  if (!Number.isFinite(days) || days <= 0) return '';
+  if (ext === 'sql' || ext === 'sql.gz') {
+    return `find ${shq(dir)} -maxdepth 1 -type f \\( -name '*.sql' -o -name '*.sql.gz' \\) -mtime +${days} -delete`;
+  }
+  return `find ${shq(dir)} -maxdepth 1 -type f -name '*.dump' -mtime +${days} -delete`;
+}
+
+/**
+ * Construye el comando para listar las bases de datos disponibles en el servidor.
+ */
+function buildListDatabasesCommand({ engine, dbHost, dbPort, dbUser, dbPassword }) {
+  const host = shq(dbHost || '127.0.0.1');
+  const port = Number(dbPort) || DEFAULT_PORTS[engine] || 5432;
+  const user = shq(dbUser || (engine === 'mysql' ? 'root' : 'postgres'));
+  const pwd = dbPassword ? (engine === 'mysql' ? `MYSQL_PWD=${shq(dbPassword)} ` : `PGPASSWORD=${shq(dbPassword)} `) : '';
+
+  if (engine === 'mysql') {
+    return `${pwd}mysql -h ${host} --port=${port} -u ${user} -N -e "SHOW DATABASES;"`;
+  }
+  return `${pwd}psql -h ${host} -p ${port} -U ${user} -d postgres -At -c "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY datname;"`;
 }
 
 /** Argumentos SSH comunes: clave, sin interacción y con aviso de host nuevo aceptado. */
@@ -91,19 +170,25 @@ async function executeRemoteBackup({
   dbUser,
   dbPassword,
   remoteDir,
+  retentionDays = 0,
+  compress = false,
   timeoutMs = SSH_TIMEOUT_MS,
 }) {
   const base = String(remoteDir || DEFAULT_REMOTE_DIR).replace(/\/+$/, '');
   const dir = `${base}/${sanitizeName(server.name)}`;
-  const ext = engine === 'mysql' ? 'sql' : 'dump';
+  const useGzip = engine === 'mysql' && Boolean(compress);
+  const ext = engine === 'mysql' ? (useGzip ? 'sql.gz' : 'sql') : 'dump';
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const filePath = `${dir}/${sanitizeName(databaseName)}_${stamp}.${ext}`;
 
-  const remoteCmd = [
+  const steps = [
     `mkdir -p ${shq(dir)}`,
-    buildBackupCommand({ engine, databaseName, dbHost, dbPort, dbUser, dbPassword, filePath }),
+    buildBackupCommand({ engine, databaseName, dbHost, dbPort, dbUser, dbPassword, filePath, compress: useGzip }),
     `stat -c %s ${shq(filePath)}`,
-  ].join(' && ');
+  ];
+  const cleanupCmd = buildCleanupCommand({ dir, ext, retentionDays });
+  if (cleanupCmd) steps.push(cleanupCmd);
+  const remoteCmd = steps.join(' && ');
 
   try {
     const { stdout } = await execFileAsync('ssh', buildSshArgs(server, remoteCmd), {
@@ -136,9 +221,53 @@ async function executeRemoteBackup({
         message = `No se pudo conectar por SSH a ${server.ssh_user || 'root'}@${server.hostname}.`;
       }
     }
-    const error = new Error(message.slice(0, 600));
+    const error = new Error(message.slice(0, 1200));
     error.filePath = filePath;
     throw error;
+  }
+}
+
+const MYSQL_SYSTEM_DBS = new Set(['information_schema', 'performance_schema', 'mysql', 'sys']);
+
+/** Lista las bases de datos del servidor remoto vía SSH (PostgreSQL o MySQL). */
+async function listRemoteDatabases({
+  server,
+  engine,
+  dbHost,
+  dbPort,
+  dbUser,
+  dbPassword,
+  timeoutMs = DISCOVER_TIMEOUT_MS,
+}) {
+  const remoteCmd = buildListDatabasesCommand({ engine, dbHost, dbPort, dbUser, dbPassword });
+  try {
+    const { stdout } = await execFileAsync('ssh', buildSshArgs(server, remoteCmd), {
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+    });
+    const list = String(stdout || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .filter((name) => (engine === 'mysql' ? !MYSQL_SYSTEM_DBS.has(name.toLowerCase()) : true));
+    return { ok: true, databases: list };
+  } catch (err) {
+    let message = String(err.stderr || '').trim() || String(err.stdout || '').trim();
+    if (!message) {
+      if (err.code === 'ENOENT') {
+        message = 'No se encontró el binario `ssh` en el servidor donde corre KumaPanel.';
+      } else if (err.killed || err.signal === 'SIGTERM') {
+        message = 'La detección de bases de datos superó el tiempo límite.';
+      } else {
+        message = `No se pudo listar las bases de datos en ${server.ssh_user || 'root'}@${server.hostname}:${server.ssh_port || 22}.`;
+      }
+    }
+    const sshPort = Number(server.ssh_port) || 22;
+    if (sshPort === 5432 || sshPort === 3306) {
+      message += ` (Nota: el puerto SSH del servidor está en ${sshPort}, que suele ser el puerto de BD; normalmente SSH usa el puerto 22.)`;
+    }
+    throw new Error(message.slice(0, 1200));
   }
 }
 
@@ -149,7 +278,13 @@ module.exports = {
   SSH_TIMEOUT_MS,
   shq,
   sanitizeName,
+  getBackupSecret,
+  encryptSecret,
+  decryptSecret,
   buildBackupCommand,
+  buildCleanupCommand,
+  buildListDatabasesCommand,
   buildSshArgs,
   executeRemoteBackup,
+  listRemoteDatabases,
 };

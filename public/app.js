@@ -22,6 +22,7 @@
     incidents: [],
     incidentFilter: 'all',
     backups: [],
+    backupSchedules: [],
     backupsLoaded: false,
     backupFilters: { serverId: '', type: 'all', search: '' },
     dockerInfo: { loaded: false, available: false, error: null, containers: [] },
@@ -341,6 +342,18 @@
         // ignore
       }
     });
+
+    es.addEventListener('backup_schedules_changed', (e) => {
+      try {
+        const data = JSON.parse(e.data);
+        if (Array.isArray(data.schedules)) {
+          state.backupSchedules = data.schedules;
+          if (state.view === 'backups') render();
+        }
+      } catch {
+        // ignore
+      }
+    });
   }
 
   function updateLivePill() {
@@ -421,8 +434,12 @@
 
   async function loadBackups(rerender = true) {
     try {
-      const res = await window.Api.get('/api/backups?limit=500');
+      const [res, schRes] = await Promise.all([
+        window.Api.get('/api/backups?limit=500'),
+        window.Api.get('/api/backup-schedules'),
+      ]);
       state.backups = res.backups || [];
+      state.backupSchedules = schRes.schedules || [];
       state.backupsLoaded = true;
       if (rerender && state.view === 'backups') render();
     } catch (err) {
@@ -1546,6 +1563,81 @@
     );
   }
 
+  function formatScheduleFrequency(s) {
+    const days = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
+    if (s.frequency === 'hourly') {
+      const min = String((s.run_time || '00:00').split(':')[1] || '00').padStart(2, '0');
+      return `Cada hora (:${min})`;
+    }
+    if (s.frequency === 'interval') {
+      return `Cada ${s.interval_hours || 24} h`;
+    }
+    if (s.frequency === 'weekly') {
+      return `Semanal (${days[Number(s.day_of_week) || 0]} ${s.run_time || '02:00'})`;
+    }
+    return `Diario (${s.run_time || '02:00'})`;
+  }
+
+  function bindDiscoverDatabasesButton(root, { engineSel, portInput, serverSel, hostInput, userInput, passInput, dbsTextarea }) {
+    const discoverBtn = root.querySelector('[data-discover-dbs]');
+    if (!discoverBtn) return;
+    let statusEl = root.querySelector('[data-discover-status]');
+    if (!statusEl) {
+      statusEl = document.createElement('div');
+      statusEl.setAttribute('data-discover-status', '');
+      statusEl.style.cssText = 'display:none;font-size:12px;margin-top:6px;padding:8px 10px;border-radius:6px;word-break:break-word;';
+      dbsTextarea.insertAdjacentElement('afterend', statusEl);
+    }
+    const showStatus = (msg, kind = 'error') => {
+      statusEl.style.display = msg ? 'block' : 'none';
+      statusEl.textContent = msg || '';
+      statusEl.style.background = kind === 'ok' ? 'rgba(92,221,139,0.12)' : 'rgba(220,53,69,0.12)';
+      statusEl.style.color = kind === 'ok' ? 'var(--up, #5cdd8b)' : 'var(--down, #f87171)';
+      statusEl.style.border = kind === 'ok' ? '1px solid rgba(92,221,139,0.35)' : '1px solid rgba(220,53,69,0.35)';
+    };
+    discoverBtn.addEventListener('click', async () => {
+      const serverId = Number(serverSel.value);
+      const dbUser = userInput.value.trim();
+      if (!serverId) {
+        toast('Selecciona primero un servidor.', 'error');
+        return;
+      }
+      if (!dbUser) {
+        toast('Indica el usuario de la BD para detectarlas.', 'error');
+        return;
+      }
+      showStatus('');
+      const prevText = discoverBtn.textContent;
+      discoverBtn.disabled = true;
+      discoverBtn.textContent = 'Buscando...';
+      try {
+        const res = await window.Api.post('/api/backups/discover', {
+          server_id: serverId,
+          engine: engineSel.value,
+          db_host: hostInput.value.trim() || '127.0.0.1',
+          db_port: Number(portInput.value) || null,
+          db_user: dbUser,
+          db_password: passInput.value || '',
+        });
+        const list = res.databases || [];
+        if (list.length === 0) {
+          showStatus('No se encontraron bases de datos accesibles con esas credenciales.', 'error');
+          toast('No se encontraron bases de datos accesibles.', 'warning');
+        } else {
+          dbsTextarea.value = list.join('\n');
+          showStatus(`Se detectaron ${list.length} base(s) de datos.`, 'ok');
+          toast(`Se detectaron ${list.length} base(s) de datos.`);
+        }
+      } catch (err) {
+        showStatus(err.message || 'No se pudo conectar para detectar las bases de datos.', 'error');
+        toast(err.message, 'error');
+      } finally {
+        discoverBtn.disabled = false;
+        discoverBtn.textContent = prevText;
+      }
+    });
+  }
+
   function openManualBackupModal() {
     openModal(
       `
@@ -1573,26 +1665,43 @@
               </select>
             </div>
             <div class="form-group">
+              <label>Host de la BD</label>
+              <input class="form-control" name="db_host" id="backup-db-host" value="127.0.0.1" placeholder="127.0.0.1" />
+            </div>
+            <div class="form-group">
               <label>Puerto de la BD</label>
               <input class="form-control" name="db_port" id="backup-db-port" type="number" min="1" max="65535" value="5432" />
             </div>
             <div class="form-group">
+              <label>Retención remota (días)</label>
+              <input class="form-control" name="retention_days" type="number" min="0" max="3650" value="0" />
+            </div>
+            <div class="form-group">
               <label>Usuario de la BD</label>
-              <input class="form-control" name="db_user" required placeholder="postgres / root / app_user" />
+              <input class="form-control" name="db_user" id="backup-db-user" required placeholder="postgres / root / app_user" />
             </div>
             <div class="form-group">
               <label>Contraseña de la BD (opcional)</label>
-              <input class="form-control" name="db_password" type="password" placeholder="Vacío si usas autenticación local" />
+              <input class="form-control" name="db_password" id="backup-db-pass" type="password" placeholder="Vacío si usas autenticación local" />
             </div>
             <div class="form-group full">
-              <label>Bases de datos a respaldar (una por línea)</label>
-              <textarea class="form-control" name="databases" id="backup-databases" rows="5" required placeholder="mi_base_de_datos&#10;otra_base_de_datos"></textarea>
-              <span class="form-hint">Se conectará por SSH al servidor y generará un archivo por cada base de datos.</span>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <label style="margin:0;">Bases de datos a respaldar (una por línea)</label>
+                <button type="button" class="btn btn-sm" data-discover-dbs>Detectar BDs</button>
+              </div>
+              <textarea class="form-control" name="databases" id="backup-databases" rows="4" required placeholder="mi_base_de_datos&#10;otra_base_de_datos"></textarea>
+              <span class="form-hint">Se conectará por SSH al servidor y generará un archivo por cada base de datos. Retención 0 = no borrar archivos antiguos.</span>
             </div>
             <div class="form-group full">
               <label>Directorio remoto donde guardar los archivos (opcional)</label>
               <input class="form-control" name="remote_dir" placeholder="/var/backups/kumapanel" />
               <span class="form-hint">Por defecto /var/backups/kumapanel/&lt;servidor&gt;. Los archivos permanecen en el servidor de origen.</span>
+            </div>
+            <div class="form-group full">
+              <label class="checkbox-label">
+                <input type="checkbox" name="compress" checked />
+                Comprimir dumps de MySQL con gzip (.sql.gz) — PostgreSQL (-Fc) ya comprime automáticamente
+              </label>
             </div>
           </div>
           <div class="modal-footer" style="padding:12px 0 0;">
@@ -1607,6 +1716,16 @@
         const portInput = root.querySelector('#backup-db-port');
         engineSel.addEventListener('change', () => {
           portInput.value = engineSel.value === 'mysql' ? 3306 : 5432;
+        });
+
+        bindDiscoverDatabasesButton(root, {
+          engineSel,
+          portInput,
+          serverSel: root.querySelector('#backup-server'),
+          hostInput: root.querySelector('#backup-db-host'),
+          userInput: root.querySelector('#backup-db-user'),
+          passInput: root.querySelector('#backup-db-pass'),
+          dbsTextarea: root.querySelector('#backup-databases'),
         });
 
         root.querySelector('#backup-form').addEventListener('submit', async (e) => {
@@ -1625,10 +1744,13 @@
             const res = await window.Api.post('/api/backups/run', {
               server_id: serverId,
               engine: fd.get('engine'),
+              db_host: fd.get('db_host') || '127.0.0.1',
               db_port: Number(fd.get('db_port')) || null,
               db_user: fd.get('db_user'),
               db_password: fd.get('db_password') || '',
               remote_dir: fd.get('remote_dir') || '',
+              retention_days: Number(fd.get('retention_days')) || 0,
+              compress: fd.get('compress') === 'on',
               databases: dbs,
               type: 'manual',
             });
@@ -1637,6 +1759,206 @@
             state.backups = [...(res.backups || []), ...(state.backups || [])];
             state.backupsLoaded = true;
             render();
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        });
+      }
+    );
+  }
+
+  function openBackupScheduleModal(existing = null) {
+    const isEdit = Boolean(existing);
+    const engine = existing?.engine || 'postgres';
+    const frequency = existing?.frequency || 'daily';
+    const dbsText = Array.isArray(existing?.databases) ? existing.databases.join('\n') : '';
+
+    openModal(
+      `
+      <div class="modal">
+        <div class="modal-header">
+          <h3>${isEdit ? 'Editar tarea programada' : 'Programar backup automático'}</h3>
+          <button class="btn btn-icon" data-close-modal>${window.icon('x')}</button>
+        </div>
+        <form id="backup-schedule-form" class="modal-body">
+          <div class="form-grid">
+            <div class="form-group full">
+              <label>Nombre de la tarea</label>
+              <input class="form-control" name="name" required value="${esc(existing?.name || '')}" placeholder="Ej. Postgres producción diario" />
+            </div>
+            <div class="form-group full">
+              <label>Servidor con bases de datos</label>
+              <select class="form-control" name="server_id" id="bks-server" required>
+                <option value="">Selecciona un servidor...</option>
+                ${state.servers
+                  .map(
+                    (s) =>
+                      `<option value="${s.id}" ${Number(existing?.server_id) === Number(s.id) ? 'selected' : ''}>${esc(s.name)} (${esc(s.hostname)})</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Motor de base de datos</label>
+              <select class="form-control" name="engine" id="bks-engine">
+                <option value="postgres" ${engine === 'postgres' ? 'selected' : ''}>PostgreSQL (pg_dump)</option>
+                <option value="mysql" ${engine === 'mysql' ? 'selected' : ''}>MySQL / MariaDB (mysqldump)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Host de la BD</label>
+              <input class="form-control" name="db_host" id="bks-db-host" value="${esc(existing?.db_host || '127.0.0.1')}" />
+            </div>
+            <div class="form-group">
+              <label>Puerto de la BD</label>
+              <input class="form-control" name="db_port" id="bks-db-port" type="number" min="1" max="65535" value="${esc(existing?.db_port || (engine === 'mysql' ? 3306 : 5432))}" />
+            </div>
+            <div class="form-group">
+              <label>Retención remota (días)</label>
+              <input class="form-control" name="retention_days" type="number" min="0" max="3650" value="${esc(existing?.retention_days ?? 14)}" />
+            </div>
+            <div class="form-group">
+              <label>Usuario de la BD</label>
+              <input class="form-control" name="db_user" id="bks-db-user" required value="${esc(existing?.db_user || '')}" placeholder="postgres / root / backup_user" />
+            </div>
+            <div class="form-group">
+              <label>Contraseña de la BD ${existing?.has_password ? '(guardada)' : '(opcional)'}</label>
+              <input class="form-control" name="db_password" id="bks-db-pass" type="password" placeholder="${existing?.has_password ? 'Dejar vacío para mantener la actual' : 'Vacío si usas autenticación local'}" />
+            </div>
+            <div class="form-group full">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <label style="margin:0;">Bases de datos a respaldar (una por línea)</label>
+                <button type="button" class="btn btn-sm" data-discover-dbs>Detectar BDs</button>
+              </div>
+              <textarea class="form-control" name="databases" id="bks-databases" rows="4" required placeholder="app_prod&#10;analytics">${esc(dbsText)}</textarea>
+            </div>
+            <div class="form-group">
+              <label>Frecuencia</label>
+              <select class="form-control" name="frequency" id="bks-frequency">
+                <option value="hourly" ${frequency === 'hourly' ? 'selected' : ''}>Cada hora</option>
+                <option value="daily" ${frequency === 'daily' ? 'selected' : ''}>Diario</option>
+                <option value="weekly" ${frequency === 'weekly' ? 'selected' : ''}>Semanal</option>
+                <option value="interval" ${frequency === 'interval' ? 'selected' : ''}>Cada N horas</option>
+              </select>
+            </div>
+            <div class="form-group" id="bks-time-group">
+              <label>Hora de ejecución (HH:MM)</label>
+              <input class="form-control" name="run_time" type="time" value="${esc(existing?.run_time || '02:00')}" />
+            </div>
+            <div class="form-group" id="bks-day-group">
+              <label>Día de la semana</label>
+              <select class="form-control" name="day_of_week">
+                ${[
+                  [1, 'Lunes'],
+                  [2, 'Martes'],
+                  [3, 'Miércoles'],
+                  [4, 'Jueves'],
+                  [5, 'Viernes'],
+                  [6, 'Sábado'],
+                  [0, 'Domingo'],
+                ]
+                  .map(
+                    ([val, label]) =>
+                      `<option value="${val}" ${Number(existing?.day_of_week ?? 1) === val ? 'selected' : ''}>${label}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+            <div class="form-group" id="bks-interval-group">
+              <label>Intervalo (horas)</label>
+              <input class="form-control" name="interval_hours" type="number" min="1" max="720" value="${esc(existing?.interval_hours || 6)}" />
+            </div>
+            <div class="form-group full">
+              <label>Directorio remoto (opcional)</label>
+              <input class="form-control" name="remote_dir" value="${esc(existing?.remote_dir || '')}" placeholder="/var/backups/kumapanel" />
+              <span class="form-hint">La contraseña se guarda cifrada (AES-256-GCM). Con retención &gt; 0 se borran dumps antiguos tras cada copia exitosa.</span>
+            </div>
+            <div class="form-group full">
+              <label class="checkbox-label">
+                <input type="checkbox" name="compress" ${existing ? (existing.compress !== false ? 'checked' : '') : 'checked'} />
+                Comprimir dumps de MySQL con gzip (.sql.gz)
+              </label>
+            </div>
+            <div class="form-group full">
+              <label class="checkbox-label">
+                <input type="checkbox" name="enabled" ${existing ? (existing.enabled ? 'checked' : '') : 'checked'} />
+                Tarea activa
+              </label>
+            </div>
+          </div>
+          <div class="modal-footer" style="padding:12px 0 0;">
+            <button type="button" class="btn" data-close-modal>Cancelar</button>
+            <button type="submit" class="btn btn-primary">${isEdit ? 'Guardar cambios' : 'Crear programación'}</button>
+          </div>
+        </form>
+      </div>
+      `,
+      (root) => {
+        const engineSel = root.querySelector('#bks-engine');
+        const portInput = root.querySelector('#bks-db-port');
+        engineSel.addEventListener('change', () => {
+          portInput.value = engineSel.value === 'mysql' ? 3306 : 5432;
+        });
+
+        const freqSel = root.querySelector('#bks-frequency');
+        const timeGroup = root.querySelector('#bks-time-group');
+        const dayGroup = root.querySelector('#bks-day-group');
+        const intervalGroup = root.querySelector('#bks-interval-group');
+        const syncFreqFields = () => {
+          const f = freqSel.value;
+          timeGroup.style.display = f === 'interval' ? 'none' : '';
+          dayGroup.style.display = f === 'weekly' ? '' : 'none';
+          intervalGroup.style.display = f === 'interval' ? '' : 'none';
+        };
+        freqSel.addEventListener('change', syncFreqFields);
+        syncFreqFields();
+
+        bindDiscoverDatabasesButton(root, {
+          engineSel,
+          portInput,
+          serverSel: root.querySelector('#bks-server'),
+          hostInput: root.querySelector('#bks-db-host'),
+          userInput: root.querySelector('#bks-db-user'),
+          passInput: root.querySelector('#bks-db-pass'),
+          dbsTextarea: root.querySelector('#bks-databases'),
+        });
+
+        root.querySelector('#backup-schedule-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const dbs = String(fd.get('databases') || '')
+            .split(/[\n,]/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const payload = {
+            name: fd.get('name'),
+            server_id: Number(fd.get('server_id')),
+            engine: fd.get('engine'),
+            db_host: fd.get('db_host') || '127.0.0.1',
+            db_port: Number(fd.get('db_port')) || null,
+            db_user: fd.get('db_user'),
+            databases: dbs,
+            remote_dir: fd.get('remote_dir') || '',
+            frequency: fd.get('frequency'),
+            run_time: fd.get('run_time') || '02:00',
+            day_of_week: Number(fd.get('day_of_week')) || 0,
+            interval_hours: Number(fd.get('interval_hours')) || 24,
+            retention_days: Number(fd.get('retention_days')) || 0,
+            compress: fd.get('compress') === 'on',
+            enabled: fd.get('enabled') === 'on',
+          };
+          const pwd = String(fd.get('db_password') || '');
+          if (pwd) payload.db_password = pwd;
+          try {
+            if (isEdit) {
+              await window.Api.put(`/api/backup-schedules/${existing.id}`, payload);
+              toast('Tarea programada actualizada');
+            } else {
+              await window.Api.post('/api/backup-schedules', payload);
+              toast('Tarea programada creada');
+            }
+            closeModal();
+            await loadBackups(true);
           } catch (err) {
             toast(err.message, 'error');
           }
@@ -2674,16 +2996,73 @@
       <main class="content-pane" style="width:100%;">
         <div class="page-header">
           <div>
-            <h1 class="page-title">Bitácora de Backups</h1>
-            <p class="page-subtitle">Historial de todas las copias de seguridad de bases de datos (manuales y automáticas) de tus servidores.</p>
+            <h1 class="page-title">Backups de Bases de Datos</h1>
+            <p class="page-subtitle">Ejecuta copias manuales o programa respaldos automáticos de PostgreSQL y MySQL en tus servidores Linux vía SSH.</p>
           </div>
           <div class="btn-group">
             <button class="btn" id="btn-refresh-backups">${window.icon('refresh')} Actualizar</button>
+            <button class="btn" id="btn-new-backup-schedule">${window.icon('clock')} Programar backup</button>
             <button class="btn btn-primary" id="btn-new-backup">${window.icon('plus')} Nuevo backup manual</button>
           </div>
         </div>
 
+        <div class="card" style="margin-bottom:16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <h3 style="margin:0;font-size:15px;">Tareas programadas</h3>
+            <span style="font-size:12px;color:var(--text-muted);">${(state.backupSchedules || []).filter((s) => s.enabled).length} activa(s) de ${(state.backupSchedules || []).length}</span>
+          </div>
+          ${
+            (state.backupSchedules || []).length === 0
+              ? `<div style="font-size:13px;color:var(--text-muted);padding:10px 0;">Aún no tienes backups programados. Crea uno para automatizar PostgreSQL o MySQL con retención automática.</div>`
+              : `
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Nombre</th>
+                        <th>Servidor</th>
+                        <th>Motor</th>
+                        <th>Bases de datos</th>
+                        <th>Frecuencia</th>
+                        <th>Retención</th>
+                        <th>Próxima ejecución</th>
+                        <th>Último estado</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${(state.backupSchedules || [])
+                        .map((s) => {
+                          const dbs = Array.isArray(s.databases) ? s.databases : [];
+                          return `
+                            <tr style="${s.enabled ? '' : 'opacity:0.6;'}">
+                              <td><strong>${esc(s.name)}</strong></td>
+                              <td>${esc(s.server_name || `#${s.server_id}`)}</td>
+                              <td><span class="type-badge">${s.engine === 'mysql' ? (s.compress !== false ? 'MySQL · gz' : 'MySQL') : 'Postgres'}</span></td>
+                              <td title="${esc(dbs.join(', '))}" style="font-family:var(--mono);font-size:12px;">${dbs.length} BD (${esc(dbs.slice(0, 2).join(', '))}${dbs.length > 2 ? '…' : ''})</td>
+                              <td style="font-size:12.5px;">${esc(formatScheduleFrequency(s))}</td>
+                              <td style="font-size:12.5px;">${s.retention_days > 0 ? `${s.retention_days}d` : 'Sin límite'}</td>
+                              <td style="white-space:nowrap;font-family:var(--mono);font-size:12px;">${s.enabled && s.next_run_at ? esc(formatTime(s.next_run_at)) : 'Pausada'}</td>
+                              <td>${s.last_status ? backupStatusPill(s.last_status === 'partial' ? 'pending' : s.last_status) : '<span style="color:var(--text-muted);font-size:12px;">—</span>'}</td>
+                              <td style="white-space:nowrap;">
+                                <button class="btn btn-sm" data-run-schedule="${s.id}" title="Ejecutar ahora">${window.icon('play')}</button>
+                                <button class="btn btn-sm" data-toggle-schedule="${s.id}" title="${s.enabled ? 'Pausar' : 'Activar'}">${window.icon(s.enabled ? 'pause' : 'clock')}</button>
+                                <button class="btn btn-sm" data-edit-schedule="${s.id}" title="Editar">${window.icon('edit')}</button>
+                                <button class="btn btn-sm btn-danger" data-del-schedule="${s.id}" title="Eliminar">${window.icon('trash')}</button>
+                              </td>
+                            </tr>
+                          `;
+                        })
+                        .join('')}
+                    </tbody>
+                  </table>
+                </div>
+              `
+          }
+        </div>
+
         <div class="card">
+          <h3 style="margin:0 0 12px;font-size:15px;">Bitácora de ejecución</h3>
           <div class="filter-row" style="margin-bottom:14px;gap:10px;">
             <select id="backup-filter-server">
               <option value="">Servidor: Todos</option>
@@ -3372,9 +3751,11 @@
       });
     }
 
-    // Backups (bitácora)
+    // Backups (manuales, programados y bitácora)
     const newBackupBtn = document.getElementById('btn-new-backup');
     if (newBackupBtn) newBackupBtn.addEventListener('click', () => openManualBackupModal());
+    const newScheduleBtn = document.getElementById('btn-new-backup-schedule');
+    if (newScheduleBtn) newScheduleBtn.addEventListener('click', () => openBackupScheduleModal());
     const emptyNewBackup = document.getElementById('btn-empty-new-backup');
     if (emptyNewBackup) emptyNewBackup.addEventListener('click', () => openManualBackupModal());
     const refreshBackupsBtn = document.getElementById('btn-refresh-backups');
@@ -3384,6 +3765,47 @@
         toast('Bitácora actualizada');
       });
     }
+    document.querySelectorAll('[data-run-schedule]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await window.Api.post(`/api/backup-schedules/${btn.getAttribute('data-run-schedule')}/run`);
+          toast('Backup iniciado');
+          await loadBackups(true);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+    document.querySelectorAll('[data-toggle-schedule]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          const res = await window.Api.post(`/api/backup-schedules/${btn.getAttribute('data-toggle-schedule')}/toggle`);
+          toast(res.schedule?.enabled ? 'Programación activada' : 'Programación pausada');
+          await loadBackups(true);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+    document.querySelectorAll('[data-edit-schedule]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number(btn.getAttribute('data-edit-schedule'));
+        const sch = (state.backupSchedules || []).find((item) => item.id === id);
+        if (sch) openBackupScheduleModal(sch);
+      });
+    });
+    document.querySelectorAll('[data-del-schedule]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!window.confirm('¿Eliminar esta tarea programada de backup?')) return;
+        try {
+          await window.Api.del(`/api/backup-schedules/${btn.getAttribute('data-del-schedule')}`);
+          toast('Tarea programada eliminada');
+          await loadBackups(true);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
     const backupFilterServer = document.getElementById('backup-filter-server');
     if (backupFilterServer) {
       backupFilterServer.addEventListener('change', (e) => {
