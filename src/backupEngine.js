@@ -18,8 +18,8 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_REMOTE_DIR = '/var/backups/kumapanel';
 const ENGINES = new Set(['postgres', 'mysql']);
 const DEFAULT_PORTS = { postgres: 5432, mysql: 3306 };
-const DEFAULT_TIMEOUT_MIN = Number.parseInt(process.env.BACKUP_TIMEOUT_MIN || '15', 10);
-const SSH_TIMEOUT_MS = (Number.isFinite(DEFAULT_TIMEOUT_MIN) && DEFAULT_TIMEOUT_MIN > 0 ? DEFAULT_TIMEOUT_MIN : 15) * 60 * 1000;
+const DEFAULT_TIMEOUT_MIN = Number.parseInt(process.env.BACKUP_TIMEOUT_MIN || '120', 10);
+const SSH_TIMEOUT_MS = (Number.isFinite(DEFAULT_TIMEOUT_MIN) && DEFAULT_TIMEOUT_MIN > 0 ? DEFAULT_TIMEOUT_MIN : 120) * 60 * 1000;
 const DISCOVER_TIMEOUT_MS = 20 * 1000;
 
 function deriveEncryptionKey(secret) {

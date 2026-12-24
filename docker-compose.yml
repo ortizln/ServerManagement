@@ -8,6 +8,7 @@ services:
     environment:
       - PORT=3001
       - DATA_DIR=/app/data
+      - BACKUP_TIMEOUT_MIN=120
     volumes:
       - ./data:/app/data
       - ~/.ssh:/root/.ssh:ro
