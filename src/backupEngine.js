@@ -18,7 +18,8 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_REMOTE_DIR = '/var/backups/kumapanel';
 const ENGINES = new Set(['postgres', 'mysql']);
 const DEFAULT_PORTS = { postgres: 5432, mysql: 3306 };
-const SSH_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutos por base de datos
+const DEFAULT_TIMEOUT_MIN = Number.parseInt(process.env.BACKUP_TIMEOUT_MIN || '15', 10);
+const SSH_TIMEOUT_MS = (Number.isFinite(DEFAULT_TIMEOUT_MIN) && DEFAULT_TIMEOUT_MIN > 0 ? DEFAULT_TIMEOUT_MIN : 15) * 60 * 1000;
 const DISCOVER_TIMEOUT_MS = 20 * 1000;
 
 function deriveEncryptionKey(secret) {
@@ -105,7 +106,7 @@ function buildBackupCommand({ engine, databaseName, dbHost, dbPort, dbUser, dbPa
       `--single-transaction --routines --triggers --events ${db}`;
     return compress ? `set -o pipefail; ${dump} | gzip -c > ${file}` : `${dump} > ${file}`;
   }
-  return `${pwd}pg_dump -h ${host} -p ${port} -U ${user} -Fc -f ${file} ${db}`;
+  return `${pwd}pg_dump -w -h ${host} -p ${port} -U ${user} -Fc -f ${file} ${db}`;
 }
 
 /**
@@ -133,7 +134,7 @@ function buildListDatabasesCommand({ engine, dbHost, dbPort, dbUser, dbPassword 
   if (engine === 'mysql') {
     return `${pwd}mysql -h ${host} --port=${port} -u ${user} -N -e "SHOW DATABASES;"`;
   }
-  return `${pwd}psql -h ${host} -p ${port} -U ${user} -d postgres -At -c "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY datname;"`;
+  return `${pwd}psql -w -h ${host} -p ${port} -U ${user} -d postgres -At -c "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY datname;"`;
 }
 
 /** Argumentos SSH comunes: clave, sin interacción y con aviso de host nuevo aceptado. */
@@ -151,6 +152,10 @@ function buildSshArgs(server, remoteCmd, { usePassword = false } = {}) {
   args.push(
     '-o',
     'ConnectTimeout=10',
+    '-o',
+    'ServerAliveInterval=30',
+    '-o',
+    'ServerAliveCountMax=6',
     '-o',
     'StrictHostKeyChecking=accept-new',
     '-o',
