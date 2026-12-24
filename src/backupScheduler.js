@@ -131,8 +131,8 @@ async function processBackupQueue(rows, options, emitEvent) {
       const errMsg = String(err.message || 'Error desconocido durante el backup.');
       db.prepare(
         `UPDATE backups SET status = 'failed', finished_at = ?, duration_ms = ?,
-           file_path = ?, message = ? WHERE id = ?`
-      ).run(finishedAt, Date.now() - startedMs, err.filePath || '', errMsg, row.id);
+           file_path = '', message = ? WHERE id = ?`
+      ).run(finishedAt, Date.now() - startedMs, errMsg, row.id);
       failCount += 1;
       failures.push(`${row.database_name}: ${errMsg.slice(0, 180)}`);
     }

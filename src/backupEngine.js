@@ -266,6 +266,10 @@ async function executeRemoteBackup({
         message = `No se pudo conectar por SSH a ${server.ssh_user || 'root'}@${server.hostname}.`;
       }
     }
+    if (/permission denied/i.test(message) && /mkdir|output file|open/i.test(message)) {
+      const user = server.ssh_user || 'root';
+      message += ` — Solución en el servidor remoto: sudo mkdir -p ${dir} && sudo chown -R ${user}:${user} ${base}`;
+    }
     const error = new Error(message.slice(0, 1200));
     error.filePath = filePath;
     throw error;

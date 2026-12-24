@@ -3141,10 +3141,10 @@
                                 <td>${backupStatusPill(b.status)}</td>
                                 <td style="font-family:var(--mono);font-size:12px;">${esc(backupDuration(b.duration_ms))}</td>
                                 <td style="font-family:var(--mono);font-size:12px;">${b.file_size_bytes ? esc(formatBytes(b.file_size_bytes)) : '—'}</td>
-                                <td style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(b.message || '')}">${esc(b.message || '—')}</td>
+                                <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${b.status === 'failed' ? 'color:var(--down,#f87171);cursor:pointer;' : ''}" title="${esc(b.message || '')}" ${b.status === 'failed' ? `data-show-backup-err="${b.id}"` : ''}>${esc(b.message || '—')}</td>
                                 <td style="white-space:nowrap;">
                                   ${
-                                    b.file_path
+                                    b.file_path && b.status === 'completed'
                                       ? `<button class="btn btn-sm" data-copy="${esc(b.file_path)}" title="Copiar ruta del archivo">${window.icon('copy')}</button>`
                                       : ''
                                   }
@@ -3847,6 +3847,27 @@
         }
       });
     }
+    document.querySelectorAll('[data-show-backup-err]').forEach((cell) => {
+      cell.addEventListener('click', () => {
+        const id = Number(cell.getAttribute('data-show-backup-err'));
+        const item = (state.backups || []).find((b) => b.id === id);
+        if (!item) return;
+        openModal(`
+          <div class="modal" style="max-width:640px;">
+            <div class="modal-header">
+              <h3>Detalle del error · ${esc(item.database_name || 'Backup')}</h3>
+              <button class="btn btn-icon" data-close-modal>${window.icon('x')}</button>
+            </div>
+            <div class="modal-body">
+              <pre style="white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:12.5px;background:rgba(220,53,69,0.08);border:1px solid rgba(220,53,69,0.3);padding:12px;border-radius:8px;margin:0;">${esc(item.message || 'Sin detalle')}</pre>
+            </div>
+            <div class="modal-footer">
+              <button class="btn" data-close-modal>Cerrar</button>
+            </div>
+          </div>
+        `);
+      });
+    });
     document.querySelectorAll('[data-del-backup]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         if (!window.confirm('¿Eliminar este registro de la bitácora de backups? (No borra el archivo del servidor remoto)')) return;
