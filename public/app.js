@@ -898,6 +898,15 @@
               <label>Puerto SSH</label>
               <input class="form-control" name="ssh_port" type="number" min="1" max="65535" value="${esc(s.ssh_port || 22)}" />
             </div>
+            <div class="form-group full">
+              <label>Contraseña SSH ${s.has_ssh_password ? '(guardada cifrada)' : '(opcional — si usas llave SSH déjalo vacío)'}</label>
+              <input class="form-control" name="ssh_password" type="password" placeholder="${s.has_ssh_password ? 'Dejar vacío para mantener la actual' : 'Requiere sshpass en Debian/Docker'}" autocomplete="new-password" />
+              ${
+                s.has_ssh_password
+                  ? `<label class="checkbox-label" style="margin-top:6px;"><input type="checkbox" name="clear_ssh_password" /> Eliminar contraseña SSH guardada (usar llave SSH)</label>`
+                  : `<span class="form-hint">Se guarda cifrada (AES-256-GCM). En producción Debian instala: <code>sudo apt install -y sshpass</code></span>`
+              }
+            </div>
             <div class="form-group">
               <label>Proveedor</label>
               <input class="form-control" name="provider" placeholder="Hetzner / HomeLab / AWS / Proxmox" value="${esc(s.provider || '')}" />
@@ -937,6 +946,11 @@
             os: fd.get('os'),
             ssh_user: fd.get('ssh_user'),
             ssh_port: Number(fd.get('ssh_port') || 22),
+            ...(fd.get('clear_ssh_password') === 'on'
+              ? { clear_ssh_password: true }
+              : fd.get('ssh_password')
+                ? { ssh_password: fd.get('ssh_password') }
+                : {}),
             provider: fd.get('provider'),
             location: fd.get('location'),
             specs: fd.get('specs'),

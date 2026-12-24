@@ -11,7 +11,7 @@
 
 const { execFile } = require('child_process');
 const { promisify } = require('util');
-const { shq, buildSshArgs } = require('./backupEngine');
+const { shq, buildSshCommand, getServerSshPassword } = require('./backupEngine');
 const { isSafeContainerName } = require('./utils');
 
 const execFileAsync = promisify(execFile);
@@ -78,10 +78,12 @@ function describeFailure(err, bin, timeoutMs) {
 async function execAction({ server, bin, args, timeoutMs }) {
   if (server) {
     const remoteCmd = [bin, ...args].map(shq).join(' ');
-    return execFileAsync('ssh', buildSshArgs(server, remoteCmd), {
+    const sshExec = buildSshCommand(server, remoteCmd, getServerSshPassword(server));
+    return execFileAsync(sshExec.bin, sshExec.args, {
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
+      env: sshExec.env,
     });
   }
   return execFileAsync(bin, args, {

@@ -293,6 +293,7 @@ function createSchema(db) {
   ensureColumn('servers', 'agent_token', 'TEXT DEFAULT NULL');
   ensureColumn('servers', 'last_metrics', "TEXT DEFAULT NULL");
   ensureColumn('servers', 'last_metrics_at', 'TEXT DEFAULT NULL');
+  ensureColumn('servers', 'ssh_password_enc', "TEXT DEFAULT ''");
 
   ensureColumn('users', 'totp_secret', 'TEXT DEFAULT NULL');
   ensureColumn('users', 'totp_enabled', 'INTEGER DEFAULT 0');

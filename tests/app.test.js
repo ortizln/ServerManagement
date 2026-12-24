@@ -18,6 +18,7 @@ const {
   buildCleanupCommand,
   buildListDatabasesCommand,
   buildSshArgs,
+  buildSshCommand,
   encryptSecret,
   decryptSecret,
   shq,
@@ -186,6 +187,19 @@ test('programador de backups: cifrado, retención, discovery y próximo disparo'
   const weeklyNext = computeNextRunAt({ frequency: 'weekly', day_of_week: 1, run_time: '02:00' }, base);
   assert.ok(Date.parse(weeklyNext) > base.getTime());
   assert.equal(new Date(weeklyNext).getDay(), 1);
+
+  const keyCmd = buildSshCommand({ hostname: '10.0.0.2', ssh_user: 'dev', ssh_port: 22 }, 'echo OK', '');
+  assert.equal(keyCmd.bin, 'ssh');
+  assert.ok(keyCmd.args.includes('BatchMode=yes'));
+  assert.equal(keyCmd.usingPassword, false);
+
+  const pwdCmd = buildSshCommand({ hostname: '10.0.0.2', ssh_user: 'dev', ssh_port: 22 }, 'echo OK', 'secretSSH');
+  assert.equal(pwdCmd.bin, 'sshpass');
+  assert.equal(pwdCmd.args[0], '-e');
+  assert.equal(pwdCmd.args[1], 'ssh');
+  assert.equal(pwdCmd.env.SSHPASS, 'secretSSH');
+  assert.ok(!pwdCmd.args.join(' ').includes('secretSSH'));
+  assert.equal(pwdCmd.usingPassword, true);
 });
 
 test('utilidades de validación y parseo', () => {
@@ -258,8 +272,11 @@ test('flujo completo API: auth, monitores reales, push, mantenimiento, status pa
       role: 'App Server',
       ssh_user: 'ubuntu',
       ssh_port: 2222,
+      ssh_password: 'ssh_secret_value',
     });
     assert.equal(srv.status, 201);
+    assert.equal(srv.json.server.has_ssh_password, true);
+    assert.equal(srv.json.server.ssh_password_enc, undefined);
     const serverId = srv.json.server.id;
 
     // Crear tag

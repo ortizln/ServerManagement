@@ -157,8 +157,10 @@ function getAllServers(monitorEngine) {
       .reverse();
     const lastAt = s.last_metrics_at ? Date.parse(s.last_metrics_at) : 0;
     const agentOnline = lastAt > 0 && Date.now() - lastAt < 3 * 60 * 1000;
+    const { ssh_password_enc, ...publicServer } = s;
     return {
-      ...s,
+      ...publicServer,
+      has_ssh_password: Boolean(ssh_password_enc),
       is_local: Boolean(s.is_local),
       tags: parseJsonSafe(s.tags, []),
       lastMetrics: parseJsonSafe(s.last_metrics, null),
@@ -1252,11 +1254,23 @@ function createApiHandler({ monitorEngine, backupScheduler, emitEvent }) {
           return true;
         }
         const ts = nowIso();
+        const sshPasswordEnc = body.ssh_password
+          ? encryptSecret(
+              body.ssh_password,
+              getBackupSecret(
+                (k, fb) => {
+                  const r = db.prepare('SELECT value FROM settings WHERE key = ?').get(k);
+                  return r ? r.value : fb;
+                },
+                setSetting
+              )
+            )
+          : '';
         const info = db
           .prepare(
             `INSERT INTO servers
-              (name, hostname, role, os, ssh_user, ssh_port, provider, location, specs, notes, is_local, tags, agent_token, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              (name, hostname, role, os, ssh_user, ssh_port, ssh_password_enc, provider, location, specs, notes, is_local, tags, agent_token, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             String(body.name).trim(),
@@ -1265,6 +1279,7 @@ function createApiHandler({ monitorEngine, backupScheduler, emitEvent }) {
             String(body.os || 'Linux').trim(),
             String(body.ssh_user || 'root').trim(),
             toInt(body.ssh_port, 22, 1, 65535),
+            sshPasswordEnc,
             String(body.provider || '').trim(),
             String(body.location || '').trim(),
             String(body.specs || '').trim(),
@@ -1321,9 +1336,24 @@ function createApiHandler({ monitorEngine, backupScheduler, emitEvent }) {
         if (method === 'PUT') {
           const body = await readJsonBody(req);
           const merged = { ...existing, ...body };
+          let sshPasswordEnc = existing.ssh_password_enc || '';
+          if (body.clear_ssh_password) {
+            sshPasswordEnc = '';
+          } else if (body.ssh_password !== undefined && String(body.ssh_password) !== '') {
+            sshPasswordEnc = encryptSecret(
+              body.ssh_password,
+              getBackupSecret(
+                (k, fb) => {
+                  const r = db.prepare('SELECT value FROM settings WHERE key = ?').get(k);
+                  return r ? r.value : fb;
+                },
+                setSetting
+              )
+            );
+          }
           db.prepare(
             `UPDATE servers SET
-               name = ?, hostname = ?, role = ?, os = ?, ssh_user = ?, ssh_port = ?,
+               name = ?, hostname = ?, role = ?, os = ?, ssh_user = ?, ssh_port = ?, ssh_password_enc = ?,
                provider = ?, location = ?, specs = ?, notes = ?, is_local = ?, tags = ?, updated_at = ?
              WHERE id = ?`
           ).run(
@@ -1333,6 +1363,7 @@ function createApiHandler({ monitorEngine, backupScheduler, emitEvent }) {
             String(merged.os || 'Linux').trim(),
             String(merged.ssh_user || 'root').trim(),
             toInt(merged.ssh_port, 22, 1, 65535),
+            sshPasswordEnc,
             String(merged.provider || '').trim(),
             String(merged.location || '').trim(),
             String(merged.specs || '').trim(),
@@ -2201,7 +2232,10 @@ function createApiHandler({ monitorEngine, backupScheduler, emitEvent }) {
           exportedAt: nowIso(),
           settings: getAllSettings(),
           tags: db.prepare('SELECT * FROM tags').all(),
-          servers: db.prepare('SELECT * FROM servers').all(),
+          servers: db
+            .prepare('SELECT * FROM servers')
+            .all()
+            .map(({ ssh_password_enc, ...rest }) => rest),
           monitors: db.prepare('SELECT * FROM monitors').all(),
           monitorTags: db.prepare('SELECT * FROM monitor_tags').all(),
           notifications: db.prepare('SELECT * FROM notifications').all(),

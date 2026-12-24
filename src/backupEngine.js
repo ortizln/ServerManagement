@@ -137,15 +137,18 @@ function buildListDatabasesCommand({ engine, dbHost, dbPort, dbUser, dbPassword 
 }
 
 /** Argumentos SSH comunes: clave, sin interacción y con aviso de host nuevo aceptado. */
-function buildSshArgs(server, remoteCmd) {
+function buildSshArgs(server, remoteCmd, { usePassword = false } = {}) {
   const port = Number(server.ssh_port) || 22;
   const user = String(server.ssh_user || 'root');
   const target = `${user}@${server.hostname}`;
-  return [
-    '-p',
-    String(port),
-    '-o',
-    'BatchMode=yes',
+  const args = ['-p', String(port)];
+  if (!usePassword) {
+    args.push('-o', 'BatchMode=yes');
+  } else {
+    args.push('-o', 'PreferredAuthentications=password,keyboard-interactive');
+    args.push('-o', 'PubkeyAuthentication=no');
+  }
+  args.push(
     '-o',
     'ConnectTimeout=10',
     '-o',
@@ -153,8 +156,44 @@ function buildSshArgs(server, remoteCmd) {
     '-o',
     'LogLevel=ERROR',
     target,
-    remoteCmd,
-  ];
+    remoteCmd
+  );
+  return args;
+}
+
+/**
+ * Construye la invocación SSH:
+ * - Si hay `sshPassword`, usa `sshpass -e ssh ...` pasando la contraseña por `SSHPASS` (env).
+ * - Si no hay contraseña, usa `ssh ...` con llave pública (`BatchMode=yes`).
+ */
+function buildSshCommand(server, remoteCmd, sshPassword = '') {
+  const pwd = String(sshPassword || '');
+  if (pwd) {
+    return {
+      bin: 'sshpass',
+      args: ['-e', 'ssh', ...buildSshArgs(server, remoteCmd, { usePassword: true })],
+      env: { ...process.env, SSHPASS: pwd },
+      usingPassword: true,
+    };
+  }
+  return {
+    bin: 'ssh',
+    args: buildSshArgs(server, remoteCmd, { usePassword: false }),
+    env: process.env,
+    usingPassword: false,
+  };
+}
+
+/** Obtiene y descifra la contraseña SSH guardada del servidor (si existe). */
+function getServerSshPassword(server) {
+  if (!server || !server.ssh_password_enc) return '';
+  try {
+    const { getSetting, setSetting } = require('./db');
+    const secret = getBackupSecret(getSetting, setSetting);
+    return decryptSecret(server.ssh_password_enc, secret);
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -190,11 +229,15 @@ async function executeRemoteBackup({
   if (cleanupCmd) steps.push(cleanupCmd);
   const remoteCmd = steps.join(' && ');
 
+  const sshPassword = getServerSshPassword(server);
+  const sshExec = buildSshCommand(server, remoteCmd, sshPassword);
+
   try {
-    const { stdout } = await execFileAsync('ssh', buildSshArgs(server, remoteCmd), {
+    const { stdout } = await execFileAsync(sshExec.bin, sshExec.args, {
       timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
       windowsHide: true,
+      env: sshExec.env,
     });
     const lines = String(stdout || '').trim().split('\n').filter(Boolean);
     const sizeBytes = Number.parseInt(lines[lines.length - 1] || '', 10);
@@ -210,7 +253,9 @@ async function executeRemoteBackup({
     let message = String(err.stderr || '').trim() || String(err.stdout || '').trim();
     if (!message) {
       if (err.code === 'ENOENT') {
-        message = 'No se encontró el binario `ssh` en el servidor donde corre KumaPanel.';
+        message = sshExec.usingPassword
+          ? 'Se configuró contraseña SSH, pero no se encontró `sshpass` en este sistema. En Debian instala: sudo apt install -y sshpass (en Windows usa llave SSH).'
+          : 'No se encontró el binario `ssh` en el servidor donde corre KumaPanel.';
       } else if (err.killed || err.signal === 'SIGTERM') {
         message = `El backup superó el tiempo límite de ${Math.round(timeoutMs / 60000)} minutos.`;
       } else if (typeof err.code === 'number') {
@@ -240,11 +285,14 @@ async function listRemoteDatabases({
   timeoutMs = DISCOVER_TIMEOUT_MS,
 }) {
   const remoteCmd = buildListDatabasesCommand({ engine, dbHost, dbPort, dbUser, dbPassword });
+  const sshPassword = getServerSshPassword(server);
+  const sshExec = buildSshCommand(server, remoteCmd, sshPassword);
   try {
-    const { stdout } = await execFileAsync('ssh', buildSshArgs(server, remoteCmd), {
+    const { stdout } = await execFileAsync(sshExec.bin, sshExec.args, {
       timeout: timeoutMs,
       maxBuffer: 2 * 1024 * 1024,
       windowsHide: true,
+      env: sshExec.env,
     });
     const list = String(stdout || '')
       .split(/\r?\n/)
@@ -256,7 +304,9 @@ async function listRemoteDatabases({
     let message = String(err.stderr || '').trim() || String(err.stdout || '').trim();
     if (!message) {
       if (err.code === 'ENOENT') {
-        message = 'No se encontró el binario `ssh` en el servidor donde corre KumaPanel.';
+        message = sshExec.usingPassword
+          ? 'Se configuró contraseña SSH, pero no se encontró `sshpass` en este sistema. En Debian instala: sudo apt install -y sshpass (en Windows usa llave SSH).'
+          : 'No se encontró el binario `ssh` en el servidor donde corre KumaPanel.';
       } else if (err.killed || err.signal === 'SIGTERM') {
         message = 'La detección de bases de datos superó el tiempo límite.';
       } else {
@@ -285,6 +335,8 @@ module.exports = {
   buildCleanupCommand,
   buildListDatabasesCommand,
   buildSshArgs,
+  buildSshCommand,
+  getServerSshPassword,
   executeRemoteBackup,
   listRemoteDatabases,
 };

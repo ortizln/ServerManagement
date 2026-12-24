@@ -2,8 +2,8 @@ FROM node:22-alpine
 
 WORKDIR /app
 
-# Utilidades ping (ICMP) y ssh (backups/control remoto)
-RUN apk add --no-cache iputils openssh-client
+# Utilidades ping (ICMP), ssh y sshpass (backups/control remoto)
+RUN apk add --no-cache iputils openssh-client sshpass
 
 COPY package.json server.js ./
 COPY src ./src
